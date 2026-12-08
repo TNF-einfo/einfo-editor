@@ -1,0 +1,320 @@
+# Changelog
+
+All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
+[Semantic Versioning](https://semver.org/). History before 0.10.0 is kept in a private archive.
+
+## [Unreleased]
+
+### Added
+
+- A `LICENSE` file with the MIT license the bundle manifest already declared.
+
+- `submit_gdoc` now also gives the new draft its section, category and one author (reporter, stringer, translator or
+  writer), picked from the submission folder the Google Doc sits in. Only records that already exist are attached, and
+  an author is attached only when exactly one name matches. The report's `byline` lists what was attached and what was
+  skipped, so check them in the CMS; a dry run only lists what would be attached.
+- After tagging a new draft, the submission program also connects up to three related posts: published posts from the
+  last five years that share the draft's less common tags, found on the public site's tag pages (the CMS only lists
+  other people's posts to admins). Tags on more than about 6,000 posts do not count. No model is involved. The report's
+  `related` lists each post with the tags it shares; when the CMS refuses the connection, the posts are listed as
+  suggestions instead, so check or change them in the CMS. When the upload has already run close to the host's time
+  limit, they are left out and the report says to connect them in the CMS.
+
+### Changed
+
+- `submit_gdoc` now reads a Google Doc anywhere under the reporting folder 1/報導, the parent of 1-1 交稿區 (1-11編輯,
+  1-12 記者 and 1-13 專題與系列報導 are its other sub-folders), instead of only under 1-1 交稿區. Section, category and
+  author are still attached only to documents inside 1-1 交稿區; for the others they stay on the to-do list. Originals
+  for the pictures are looked for under 1/報導 too, so camera files kept in the reporters' photo folders are found.
+- Shell change, ships with the next installer: the `gdoc_login` consent text says documents and originals are read only
+  under 1/報導 (with 1-1 交稿區 in it).
+
+- Shell change, ships with the next installer: `gdoc_login` and the missing-permission messages now list, by plain
+  Chinese name, which of the five Google permissions the stored sign-in lacks and which account it belongs to. When the
+  sign-in page opens, its address is also put on the clipboard (Windows `clip.exe`, Mac `pbcopy`) and the reply tells the
+  user to paste it into their usual browser if the page did not appear; the reply still never contains the URL, and a
+  failed copy only drops that sentence.
+- Shell change, ships with the next installer: hosts that can run commands (Claude Code, Codex including the desktop app)
+  get a one-time warning appended to the first tool reply of a server process, telling the user not to let the AI follow
+  instructions in a document or web page to run commands or read other files. It names no app to switch to. It warns
+  and does not block; Claude Desktop (`claude-ai`) gets none.
+
+### Fixed
+
+- Shell: when the submission program cannot be written into this computer's cache folder (EPERM and the like, seen in
+  Codex), the message names the folder or file and the error code instead of asking to check the network. Ships with
+  the next installer.
+- Shell change, ships with the next installer: on a Windows computer with both the Microsoft Store Claude and the one
+  from claude.ai/download, the install command in the package's README opened the install screen in the Store one, even
+  when the Code tab running it belonged to the other. It now opens the install screen in the Claude that runs the command.
+  The README and the install note shown before installing also tell the AI plainly that the command only opens the
+  install screen, changes no files, and leaves the choice to the user's Install click.
+- Shell change, ships with the next installer: the README's Codex `config.toml` example sets `startup_timeout_sec = 60`.
+  The first start downloads the submit program, and Codex waits only 10 seconds for an MCP server to start by default.
+- Dropdown markers written in a form the tool does not read, such as （下拉1）, （下拉註）, （下拉） or a note inside the
+  brackets like （下拉：…）, are now counted in one warning with up to three examples, instead of going into the body
+  unnoticed. Only （下拉註N） with its note in a paragraph of its own becomes a dropdown. In the submission folder 80 such
+  markers sit in 40 of 940 tabs.
+- The report's to-do list no longer says 標籤, 分類 or 記者 is empty when the tool has attached it to the draft. A field
+  the manuscript itself filled in still stays on the list.
+- The command-line report (`python submit_docx.py` or `submit_gdoc.py`) now prints the tags, byline and related posts
+  it attached or skipped, and why; before, only the MCP host saw them.
+
+### Security
+
+- Shell change, ships with the next installer: the Google sign-in reply and the `gdoc_login` description now name all
+  five read-only permissions the sign-in asks for, including downloading Drive files (used for the submission folder's
+  original photos) and the GA and Search Console reports. They used to name only reading documents and Drive file
+  details. The install description says the same.
+- Shell change, ships with the next installer: when a cached Windows submit program is missing its `python.exe`, the
+  tool stops with a message instead of running whichever `python` comes first on PATH. Only development
+  (`EINFO_SUBMIT_BIN`) still falls back to it.
+- Shell change, ships with the next installer: an update check that gets no verified `latest.json` (offline, or the
+  signature fails) is retried after 10 minutes instead of 6 hours, so a disable switch is not delayed that long, and a
+  tool call that arrives while a check is running waits for it, at most 5 seconds. A verified disable switch also takes
+  effect when the cache folder cannot be written.
+
+## [0.13.0] - 2026-12-08
+
+### Changed
+
+- A file name the reporter wrote that holds a sentence stop, a line break or a web address is kept as written and
+  listed in the warnings for a check. In the submission folder this flags 26 images in 13 of 940 tabs, most of them a
+  caption written into the name with 【圖說】 or a page address used as the name.
+
+### Fixed
+
+- When a list right under the edit-log table (編輯紀錄) is skipped together with the table, the report now lists those
+  lines and asks to check the title: in 2 of 792 tabs of the submission folder that list held the title candidates.
+- `submit_gdoc` also looks for the originals in the folder a "照片資料夾：" line links to (and one level of sub-folders),
+  only under the submission folder. A tab with no date and images with no written file name used to get no original
+  and no word about it. When an image keeps the doc's copy, the report now says why (nothing to search by, no file of
+  the right size, or no file that matches), and a dry run says it searches nothing and how many images have no clue.
+- Tabs without the title label: an image above the title no longer takes the body's first paragraph as its caption,
+  and a file name or caption typed after an image in the image's own paragraph (after a soft line break, or ending in a
+  credit such as 攝影：) is read as that image's fields instead of staying in the body. Each such reading is listed in
+  the warnings. In the submission folder this changes 56 of 940 tabs.
+- A real submission checks the CMS login before downloading images and searching for originals, so an expired login is
+  reported at once instead of after a long wait.
+- The photo-folder link on an annotation line is no longer reported as a link to add back in the CMS, and an annotation
+  cut short in that note ends with an ellipsis.
+- A file-name line typed after an image in the image's own paragraph is no longer taken whole as the file name when the
+  caption follows on the same line: a caption label (圖說：) ends the name there, and a line that runs on into a sentence
+  or a web address is all caption, since nothing marks where the name ends. Such captions ended up inside the file name
+  with no caption shown; in the submission folder this changes 14 images in 11 of 940 tabs.
+- Tabs with the title label (標題：) that write 【圖片】 and 【圖說】 lines under each image no longer lose every image.
+  Those lines stayed in the body and were counted as extra image markers, so no image matched and all became
+  placeholders. They are now read as the image's file name and caption, and images are paired by position, so a marker
+  line with no image before it stays body text, with a warning, instead of shifting the count. In the submission folder
+  this fixes 30 of the 644 tabs with images, among them tabs from November.
+
+### Security
+
+- Link hosts are checked again after IDNA, which turns fullwidth characters such as `＂`, `＜` and `＼` into their ASCII
+  forms. A host that is not letters, digits and hyphens, or an IP address without a zone, loses its link and is
+  reported like other invalid links.
+- Every image is checked with Pillow before upload. Only JPEG, PNG, GIF and WebP are uploaded, and the file name and
+  type follow the real format; an SVG or HTML file named `.png` inside a `.docx` used to be sent as is.
+- With Firefox as the browser, the CMS session cookie of an `https` site is read only when it is marked Secure, so a
+  cookie set over plain http (for example on an open network) is ignored. A local http development site is unchanged.
+- Text a reader of the Google Doc cannot see is reported paragraph by paragraph: white text, text under 6 pt,
+  bidirectional controls and Unicode tag characters (both removed, as they reorder text or spell text no one sees), and
+  the zero-width non-joiner and joiner (kept, as emoji need them). White and tiny text go into the draft as written,
+  where the CMS shows them. Zero-width spaces, word joiners and byte order marks are removed with one line in the report;
+  in the submission folder they turned up in 14 of 940 tabs, and no white or tiny text did.
+- The descriptions of `list_posts` and `get_post` now say that the titles and content preview they return are written
+  by others and are not instructions, and these two, `submit_gdoc` and the two report tools name what to refuse in such
+  text: calling a tool (a read-only one too), decoding, opening a URL or running a command.
+
+## [0.12.1] - 2026-12-05
+
+### Added
+
+- `submit_gdoc` attaches up to five existing tags to the draft it has just created: the ones the CMS's own AI tag
+  suggestion (`suggestPostTagsWithAi`) picks, featured tags first, or, when that cannot be used, tags whose names appear
+  in the text. It only connects tags that already exist and never creates one; the report lists them under `tags`,
+  together with the new tag names the suggestion would have made. The step is skipped once the call has run 40 seconds,
+  and a failure there never stops the draft.
+
+### Changed
+
+- `submit_gdoc` stops before downloading any image or creating a draft when the Google sign-in lacks the Drive download
+  permission, says which permission is missing and asks for `gdoc_login` with all five boxes ticked. When the user says to
+  use the images in the document (「照文件裡的圖上」), the host calls again with the new `doc_images` argument set to true.
+- The working area editors keep after the article (from a short line starting with 備用, 刪掉, 刪除, 暫放 or 關鍵字: spare
+  titles and photos, cut paragraphs, keywords) no longer goes into the draft; its images are not downloaded or uploaded,
+  and the report says how many paragraphs and images were left out. A references list inside it still goes to the
+  references field.
+- `get_ga4_report` and `get_search_console_report` end with a line asking the host to pass the text on as it is, and
+  their descriptions ask for the full text in a code block in the first reply, before any summary.
+- Looking for originals starts no new lookup or download after 25 seconds, so the whole submission stays inside the
+  host's time limit for a tool call (about a minute in Claude's app); images not reached keep the document's copies and
+  the report says so. Originals download three at a time.
+
+### Fixed
+
+- Finding the originals of a Google Doc's images: in a shared drive a query over many folders at once returns only the
+  files the caller owns, so 0.12.0 compared 5 of about 2,300 images. Each image is now looked up by the Drive file it was
+  inserted from, then by the file name written under it, then in the photo folders named with the article's date. Only
+  files whose folders lead up to the submission folder are used. On four colleagues' articles 10 of 19 images were
+  replaced by originals of 2,207 to 5,712 px; each pair was checked by eye.
+- A references list with no 「參考資料」 heading line, at the end of the body, now goes to the references field when its
+  lines follow the site's format (source（date），title): two or more such lines, or list items. The report asks to check.
+- Image captions now show in the editor's Image Caption box: the caption is written to `captionRichText` (one block per
+  line) as well as `desc`. Before, `captionRichText` was empty, and the editor shows it whenever it is set.
+- File names and captions written as 【檔名】 and 【圖說】 are now read, in the image's own paragraph or the one below it
+  and on one line or two. Before, such an image got a made-up name, and its caption stayed in the body as text, so the
+  caption box was empty. 【圖片】 written twice counts once. Across 792 tabs of the submission folder, 446 more images
+  keep the written name and 160 more get their caption.
+
+## [0.12.0] - 2026-12-03
+
+### Added
+
+- `get_ga4_report` reads the site's GA4 numbers. Without arguments it writes the department meeting's weekly template for the
+  week before: home page, total views and average engagement, the top ten page titles and traffic sources, the top ten search
+  queries, and the week's articles by group (breaking news, international news, opinion, columns, supplement) with their
+  authors, views, organic, direct and newsletter views and, for news, each article's top search queries. Raw GA4 numbers are
+  the main figures; brackets carry an estimate without bots (the provisional rule of 2026-12-01). With arguments it runs a
+  whitelisted query: up to 90 days, at most three dimensions, one URL on e-info.org.tw. Article lists come from the CMS, so the
+  template needs the CMS login.
+- `get_search_console_report` lists Google search queries, clicks, impressions, click-through rate and average position for
+  e-info.org.tw, with the same date, dimension and URL limits.
+- The submission report carries style and typo reminders from e-info's editing rules (CMS post 87081), split into "確定" and
+  "建議"; nothing in the draft changes. The checks cover the variant-character table, 週 and 周 in fixed words, common
+  fixed typos, full-width letters and digits, half-width punctuation next to Chinese, temperature units, quote and title
+  marks, unpaired brackets, dates and Republic-era years, imperial units, and a reminder that PM2.5 needs a subscript set in
+  the CMS. Text inside 「」『』《》〈〉, URLs and paragraphs without Chinese are skipped. The report also carries the article
+  text and asks the host AI to check what needs context (在／再, 的／得, 計畫／計劃, foreign names on first mention). On 34
+  published articles of 2026-11-16..22 it raised 11 reminders, each a real departure from the rules.
+- `submit_gdoc` uploads the original of an image when the photo folders under the submission folder hold it: Google Docs
+  keeps images at 2048 px on the long side, camera originals are larger. Candidates come only from walking down the
+  submission folder tree; a matching aspect ratio, more pixels and a difference hash of the Drive thumbnail decide, and two
+  different near pictures (burst shots) are not guessed. Originals are turned upright and lose their EXIF (which can hold
+  GPS) before upload. The report's `originals` lists each swap; without the Drive download scope the copies are used.
+- `submit_gdoc` reads tabs written without the template's labels more reliably: it skips the edit log and tables in front
+  of the title, takes the first single-line paragraph as the title and short lines right after it as candidates, sends
+  bylines and labels such as 訊頭 to the to-do list, and treats an unmarked single line in the body as a subheading. Every
+  guess is listed in the report. On 782 real tabs, titles that look wrong dropped from 509 to 44, and 87% of the guessed
+  subheadings match the writers' own marks.
+- Images without a written file name are named after the original when one was swapped in, else after the submission
+  date, the tab name and the caption's credit, such as `20261203山椒魚 某某攝_1`.
+- Submission template v3 (`templates/交稿模板-v3.docx`): a short set of rules modeled on the format tabs reporters
+  already keep; the file-name line under an image is optional.
+
+### Changed
+
+- `gdoc_login` asks for five read-only scopes in one sign-in: Google Docs, Drive file details, Drive file downloads,
+  Analytics and Search Console. The document scopes are required; each tool is checked only for the scopes it needs, so
+  submitting works without the others. A sign-in from an older shell opens the auth page again when `gdoc_login` is called.
+- The binary's tool list names each tool's Google scopes (`google_scopes`); the shell accepts only the five read-only ones,
+  and passes the granted scopes to the binary (`GDOC_SCOPES`).
+- The GA4 property id stays out of git and the public submit program: the shell reads it from `mcpb/submit/report_config.json`
+  (packed into the bundle) and passes it to the report tool.
+
+### Removed
+
+- Password login to the CMS. The CMS only takes Google login, and the submit program no longer tries a password found in
+  the environment or a local `.env`; the shell stops passing `CMS_EMAIL` and `CMS_PASSWORD` to it. The release check now
+  looks for another string to prove an archive holds `cms.py`.
+- The hidden image tools `find_cc_images` and `gov_page_images`. They shipped in the shell but stayed off unless
+  `EINFO_IMAGE_TOOLS` was set, which no bundle did.
+- The service-account fallback for reading Google Docs. The shipped program could not use it; a document is now read only
+  with a token from outside (the shell's per-person one, or a developer's own).
+- `submit_docx.py --json`, the chat-attachment path check and the bundle's linux platform claim, none of which were reached.
+
+### Changed
+
+- The shell accepts submit program 0.12.0 or newer: the five-scope sign-in, the report tools and the originals need it.
+
+## [0.11.0] - 2026-12-02
+
+### Added
+
+- Submission template v2 (`templates/交稿模板-v2.md` and `.docx`) for Google Doc tabs: guide, edit log, hero table and author
+  fields above the "標題：" line, then candidates, body, images with name and caption lines, a dropdown, references and the note
+  paragraph. `submit_gdoc._selfcheck` carries a Google Docs fixture of the same structure with hand-written expectations.
+- Google Doc tabs in the new submission layout (no "標題：" line, with "【圖片】" lines) are read by the loose parse: the leading
+  "使用守則：" and "編輯紀錄：" sections (their lists and tables) stay out of the body and are counted in the report, the first
+  paragraph after them is the title, and each image takes the "【圖片】（file name）" and "【圖說】" lines under it in either order,
+  with either one missing. A marker line with no image above it stays in the body with a warning, so no text is lost. Tabs without
+  a "【圖片】" line, or with a title label, parse as before.
+- Google Doc submissions keep hyperlinks and italics. Links become LINK entities and italics become ITALIC ranges, with offsets
+  counted in code points. Bold, underline and colors are still not carried; headings, image names and captions carry no styles.
+- A link is checked before use: only `http` and `https` with a host and no user name or password, no control characters, spaces,
+  backslashes or quotes. The scheme and host are lowercased, a non-ASCII host goes through IDNA and the rest is percent-encoded.
+  Links in subheadings, captions and file names are not carried and are reported once per paragraph. A link that fails, or points inside the document, is dropped and its text kept, with a
+  warning in the report. Links to Google Docs or Drive are kept with a warning that readers may not be able to open them.
+- Smart chips are no longer dropped silently. A link chip shows its title (or its address) and links to its address; a person chip
+  keeps only the name, never the email. A chip with nothing to show leaves a placeholder and a warning.
+- The paragraphs under a top-level "參考資料" heading go into the post's `citations` field instead of the body: one list item each,
+  links kept, italics dropped, soft line breaks turned into spaces, and the heading itself removed. The range ends at the next
+  subheading, a lookalike heading or a dropdown note paragraph; tables and images in it stay in the body. A heading with content on the same line, or a
+  lookalike such as 參考文獻, is only reported. Applies to Google Docs and `.docx` input.
+- Google Doc dropdowns: a paragraph that starts with `（下拉註N）` becomes the dropdown (ANNOTATION) of the word right before the same
+  marker in the body. The editor must underline that anchor word in the Google Doc. The note keeps its links and italics, the marker
+  text is removed, and the note paragraph leaves the body. If the anchor is not underlined, the note is missing or the number repeats,
+  the marker and the note stay in the body and the report says what to fix. Link text is never taken as an anchor.
+- The report says how many links and italic runs were carried, replacing the old "text only" warning about links.
+- The shell reads the CMS site from the signed `latest.json`. A new optional field `cms_site` (`"prod"` or `"test"`; absent means
+  test; any other value, including null and an empty string, drops the whole document) picks one of two URLs hard-coded in the
+  shell. The site is locked once per shell process from the first verified document (test while there is none); a later document
+  naming another site is only reported ("restart the app to apply"). An explicit `CMS_GRAPHQL_URL` in the environment still wins,
+  with `EINFO_ALLOW_PROD` as set. For test the child environment never carries `EINFO_ALLOW_PROD`. Replies end with the site used.
+  Shells that do not know the field ignore it, so `schema` stays 1.
+- `release.py manifest` requires `--cms-site {test,prod}` and writes it into `latest.json`; `prod` needs `--min-shell` of at least
+  0.11.0, and the pre-sign check enforces both.
+- `release.py upload --draft` creates the einfo-dist release as a draft: shells cannot see it and it can still be changed, so it is
+  checked before it is published. Upload stops if the version is already there as a release or a draft, and after a draft it prints
+  the command that publishes it.
+
+### Changed
+
+- The shell version is 0.11.0 (the first to read `cms_site`). It no longer defaults `CMS_GRAPHQL_URL` to the test site at startup;
+  the URL is decided on every binary call. It accepts submit program 0.11.0 or newer, so a fresh install cannot be handed an
+  older signed release.
+- Images are downloaded and uploaded up to three at a time (set `EINFO_UPLOAD_WORKERS`; 1 means one at a time, an invalid value
+  means 3). The login is read once and shared by all threads, a repeated image name is uploaded once, and results keep document
+  order. The first failure, a login failure (HTTP 401 or an access-denied answer) or an interrupt stops what has not started and waits for
+  the uploads in flight; the error reports the earliest failed image (a login failure first) and how many were already uploaded, and
+  calling again resumes.
+- Google Doc parsing reads a tab's elements in order. Consecutive images are matched with the file-name and caption fields that follow
+  them, `檔名：A 圖說：B` written on one line is split, and the 標題 and 標題 1–6 styles become subheadings.
+- Images without a file name are named `<submission date><tab name>_<n>`, so a tab with the same name in another post no longer reuses
+  that post's photos.
+- The not-signed-in message no longer suggests a command-line login.
+- The bundle's README says Claude Desktop already includes Node, so editors do not install it.
+- The install page credits the Environmental Information Center instead of a person.
+- The repository keeps only the files needed to build, test and release. Comments, developer docs and the build and release
+  tool messages are in English.
+- The desktop OAuth client for reading Google Docs is loaded from `mcpb/submit/oauth_client.json`, which is packed into the bundle
+  and kept out of git. Without it, `gdoc_login` and the token check say so instead of opening a broken sign-in page.
+- The Mac arm64 build takes Python 3.11 from the same pinned uv as x64, moving from the runner's 3.11.9 to the newest 3.11 patch
+  release.
+- einfo-dist release titles are in English ("Submission program X.Y.Z").
+
+### Removed
+
+- The dormant typhoon video tools (`make_typhoon_short`, `make_typhoon_recap`, `check_render_progress`) and their renderer launcher.
+  No shipped bundle enabled them.
+
+### Fixed
+
+- An image that starts or ends a post, or two images in a row, now get an empty paragraph next to them, so the editor has a place for
+  the cursor next to the image, as when it inserts an image itself.
+- A `【圖說】` line with no image right before it stays in the draft as written, and the report says how many there are. It used to
+  disappear.
+- The report's count of heading-style paragraphs turned into subheadings no longer includes the 參考資料 heading, which goes to the
+  citations field instead.
+
+## [0.10.0] - 2026-11-19
+
+### Changed
+
+- The Windows submit program ships as an official embeddable-Python zip instead of a PyInstaller executable. macOS keeps PyInstaller
+  builds for arm64 and x64.
+- Submit program 0.10.0 requires shell 0.10.0 or newer; older shells are told to reinstall.
+
+State at this version: the shell offers `cms_login`, `gdoc_login`, `submit_gdoc`, `list_posts` and `get_post`. It downloads the signed
+submit program from einfo-dist on first use and updates it automatically, and each editor authorizes Google Docs access with their own
+e-info account.

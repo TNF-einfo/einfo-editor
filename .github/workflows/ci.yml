@@ -1,0 +1,55 @@
+name: ci
+
+# Six pure-logic selfchecks plus a dry-run of the submission template, with no network and no CMS touched.
+# Purpose: turn "a regression blows up by itself" from "remember to run it by hand" into "always run before merging".
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  selfcheck:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # 3.11 is the Mac PyInstaller version and 3.14 is the Windows official embeddable Python version; both must pass
+        python-version: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install -r requirements.txt
+      - name: server.py selfcheck (Draft.js conversion)
+        run: python server.py selfcheck
+      - name: submit_docx.py selfcheck (golden tests for the template fixture and Google Doc tab parsing)
+        run: python submit_docx.py --selfcheck
+      - name: before_after.py selfcheck (template use, URL validation, escaping)
+        run: python before_after.py --selfcheck
+      - name: cc_images.py selftest (image search shaping and government-page string checks)
+        run: python cc_images.py --selftest
+      - name: Template dry-run (the offline path needs no credentials)
+        run: python submit_docx.py templates/交稿模板.docx --dry-run
+      - name: release.py selftest (signing, allowlist, preflight and secret-scan decisions)
+        run: python freeze/release.py --selftest
+      - name: build_win_py.py selftest (lock-file parsing and wheel picking for the Windows zip)
+        run: python freeze/build_win_py.py --selftest
+
+  commit-messages:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Commit message checker selftest
+        run: python .githooks/check_commit.py selftest
+      - name: Pull request title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: python .githooks/check_commit.py title "$TITLE"
+      - name: Commits in this pull request
+        run: python .githooks/check_commit.py range "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"

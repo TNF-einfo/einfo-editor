@@ -1,0 +1,26 @@
+#!/bin/sh
+# Run the six pure-logic selfchecks before a push (about 1 second, no network).
+#
+# Why this exists: on the GitHub Free plan a private repo has **no branch protection**,
+# so "CI must be green to merge" cannot be required on the server. The gate is therefore moved earlier, to **before the push, locally**.
+# CI still runs (only a clean environment catches dependency problems, such as an mcp major-version break), and the two complement each other.
+#
+# Enable: git config core.hooksPath .githooks
+# To bypass (rare cases): git push --no-verify
+# After the selfchecks it runs the user's global pre-push hook if one is set, because pointing core.hooksPath at this
+# folder replaces the global hooks folder (the global hook blocks direct pushes to main in repos that use pull requests).
+set -e
+input=$(cat)
+hooks_dir="$(cd "$(dirname "$0")" && pwd -P)"
+cd "$(git rev-parse --show-toplevel)"
+python server.py selfcheck >/dev/null
+python submit_docx.py --selfcheck >/dev/null      # runs submit_gdoc's too
+python before_after.py --selfcheck >/dev/null
+python cc_images.py --selftest >/dev/null
+python freeze/release.py --selftest >/dev/null    # release tool: signing, allowlist, preflight and secret-scan decisions
+python freeze/build_win_py.py --selftest >/dev/null   # assembling the Windows zip: lock-file parsing and wheel picking
+echo "pre-push: all selfchecks passed"
+global_dir="$(git config --global --get core.hooksPath || true)"
+if [ -n "$global_dir" ] && [ -x "$global_dir/pre-push" ] && [ "$(cd "$global_dir" && pwd -P)" != "$hooks_dir" ]; then
+  printf '%s\n' "$input" | "$global_dir/pre-push" "$@"
+fi

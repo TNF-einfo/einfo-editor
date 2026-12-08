@@ -1,0 +1,82 @@
+name: build-macos-submit
+
+# Freeze the Mac builds of the submit binary (`submit_docx.py` -> einfo-submit-macos-*) on a macOS runner.
+# Why CI: PyInstaller cannot cross-compile and the maintainer's machine is Windows; without these two binaries, Mac colleagues have no submit program.
+# These two are released to the public einfo-dist together with the Windows build, and the shell runs them only after downloading and verifying the signature.
+# Any account that can push to this repo decides the Mac binary's contents (CI builds the code on GitHub), so before a release the push activity
+# is compared and the run's headSha must equal the HEAD being released (freeze/release.py preflight).
+#
+# Both arches run on macos-15 (GitHub reports macos-14 as "not supported") with a Python 3.11 installed by a pinned uv:
+#   arm64 natively; x64 (Intel runners are scarce, so as in data-shorts) as an x86_64 Python under Rosetta.
+#   actions/setup-python stops at 3.11.9 for macOS arm64 (later 3.11 security releases have no macOS installer), so uv gives both
+#   arches the newest 3.11 patch release.
+# Both run freeze/build_submit.py: it builds its own clean venv and installs only the versions pinned in freeze/requirements-build.txt (--require-hashes),
+#   so all three platforms install the same thing. Do not install requirements.txt: its `mcp` pulls in `cryptography`, which has no ready wheel for x86_64-via-Rosetta.
+# Supply chain: actions are pinned to a commit SHA (the comment gives the version at that time); uv is pinned to a version and checked against its SHA-256, with no curl-pipe install.
+#   When upgrading, look up the new version's commit SHA or SHA-256 and swap it in; do not go back to a bare version tag.
+#
+# Output lands in Artifacts.
+
+# Manual trigger only: do not add `on: push` / `schedule`. Reason: macOS runners are billed at 10x
+# (one run uses about 30 minutes of quota), and producing a build amounts to declaring "this version can ship",
+# which is the maintainer's call.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x64]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
+
+      # --- Python 3.11 installed by a pinned uv; x64 runs it under Rosetta ---
+      - name: Build (Python 3.11 via uv)
+        env:
+          UV_VERSION: "0.13.7"
+          UV_SHA256: "81b811b57e4624df7ed3aac148e0359100d9962f3d9dce00aec533dc2e086731"   # uv-aarch64-apple-darwin.tar.gz
+        run: |
+          curl -LsSf -o /tmp/uv.tar.gz "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-aarch64-apple-darwin.tar.gz"
+          echo "${UV_SHA256}  /tmp/uv.tar.gz" | shasum -a 256 -c -
+          tar -xzf /tmp/uv.tar.gz -C /tmp
+          UV=/tmp/uv-aarch64-apple-darwin/uv
+          if [ "${{ matrix.arch }}" = x64 ]; then
+            sudo softwareupdate --install-rosetta --agree-to-license || true
+            REQ=cpython-3.11-macos-x86_64; RUN="arch -x86_64"
+          else
+            REQ=cpython-3.11-macos-aarch64; RUN=""
+          fi
+          "$UV" python install "$REQ"
+          PY=$("$UV" python find --managed-python "$REQ")
+          $RUN "$PY" -c "import platform; print('build python:', platform.machine(), platform.python_version())"
+          $RUN "$PY" freeze/build_submit.py          # clean venv + lock file; after the build it runs the frozen binary's --selfcheck itself
+
+      - name: Verify Mach-O arch
+        run: |
+          bin="dist/einfo-submit-macos-${{ matrix.arch }}"
+          got=$(file -b "$bin"); echo "file: $got"
+          case "${{ matrix.arch }}" in
+            arm64) echo "$got" | grep -q arm64  || { echo "::error::expected arm64: $got"; exit 1; } ;;
+            x64)   echo "$got" | grep -q x86_64 || { echo "::error::expected x86_64: $got"; exit 1; } ;;
+          esac
+          ls -l "$bin"
+
+      # Smoke test: the frozen binary runs the golden test itself (no network, no CMS).
+      # build_submit.py already ran it once; running it again leaves a separate line of evidence in the log and also prints the version.
+      - name: Smoke test (frozen --selfcheck)
+        run: |
+          chmod +x "dist/einfo-submit-macos-${{ matrix.arch }}"
+          "./dist/einfo-submit-macos-${{ matrix.arch }}" --selfcheck
+          "./dist/einfo-submit-macos-${{ matrix.arch }}" --version
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4.6.2
+        with:
+          name: einfo-submit-macos-${{ matrix.arch }}
+          path: dist/einfo-submit-macos-${{ matrix.arch }}
+          if-no-files-found: error

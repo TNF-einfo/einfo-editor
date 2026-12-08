@@ -1,0 +1,7 @@
+# Build dependencies of the submit binary: the pipeline uses only httpx and Pillow, plus PyInstaller. All three platforms use the same lock file.
+# After changing a version, regenerate the lock file (needs PyPI):
+#   uv pip compile freeze/requirements-build.in --universal --python-version 3.11 --generate-hashes -o freeze/requirements-build.txt
+# Always install with `pip install --require-hashes -r freeze/requirements-build.txt` (build_submit.py does this itself).
+httpx==0.28.1
+pillow==13.0.0
+pyinstaller==6.22.2

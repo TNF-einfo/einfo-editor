@@ -1,0 +1,7 @@
+_*.mjs
+# Trial credentials and a Google key bundled for a test period: they go into the package only, never into git
+defaults.json
+# The desktop OAuth client for reading Google Docs (submit/gdoc_auth.mjs): packed into the shell, never into git
+submit/oauth_client.json
+# The GA4 property id for the report tools (spec 013): packed into the shell, never into git or the public binary
+submit/report_config.json

@@ -1,0 +1,6 @@
+# Third-party packages the submit program uses at runtime (Windows runs the sources on the official embeddable Python).
+# Versions stay in sync with httpx and pillow in requirements-build.in; after changing them, regenerate the Windows lock file:
+#   uv pip compile freeze/requirements-runtime.in --python-platform x86_64-pc-windows-msvc --python-version 3.14 --only-binary :all: --generate-hashes -o freeze/requirements-runtime-win.txt
+# Before upgrading Pillow, verify it on a test machine with Smart App Control on (a new release needs time to build file reputation)
+httpx==0.28.1
+pillow==13.0.0

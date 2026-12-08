@@ -1,0 +1,7 @@
+# The submit binary is not in the package: the shell downloads it from einfo-dist and verifies the signature. A leftover einfo-submit-* in mcpb/bin/ is not packed in.
+bin/einfo-submit-*
+# Reading documents uses per-person authorization, so the package must contain no private key: an old defaults.json (a service-account key) still on disk is not packed either
+defaults.json
+# zod's TypeScript sources and tests (2.3 MB): not needed at Node runtime (only zod's own @zod/source condition points there),
+# and the example JWTs in the test files would make the secret scan (release.py scan) report false positives
+node_modules/zod/src/

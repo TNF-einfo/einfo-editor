@@ -1,0 +1,3 @@
+# core.autocrlf=true converts checked-out files to CRLF; git hooks are sh scripts and break on \r.
+# This protects every hook, including pre-push.
+.githooks/* text eol=lf

@@ -1,0 +1,573 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<!-- charset 一定要在最前面：少了它、瀏覽器會用系統預設編碼（在台灣是 cp950）解這個檔，
+     中文變亂碼還算小事，Big5 有些字的第二個位元組正好是反引號 `，會直接打斷下面的
+     JS 樣板字串、讓整個產生器壞掉。2026-08-25 實測過。 -->
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>前後對比產生器</title>
+
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Noto+Sans+TC:wght@400;500;700&display=swap">
+
+<style>
+  /* ── 產生器本身的樣式（前綴 gen-）。小工具的樣式在 BA_CSS，兩者不共用選擇器 ── */
+  :root {
+    --ground:      #F4F6F3;
+    --surface:     #FFFFFF;
+    --surface-sunk:#EDF0EC;
+    --ink:         #17211D;
+    --muted:       #66766E;
+    --line:        #D8DED9;
+    --accent:      #2E6B57;
+    --accent-soft: #DEEAE4;
+    --warn:        #9A5B18;
+    --warn-soft:   #F7EBDC;
+    --stage:       #EFF0ED;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --ground:      #121A17;
+      --surface:     #1A2420;
+      --surface-sunk:#141D1A;
+      --ink:         #E7EDE9;
+      --muted:       #94A69D;
+      --line:        #2C3A34;
+      --accent:      #7CC0A4;
+      --accent-soft: #21332B;
+      --warn:        #E0A867;
+      --warn-soft:   #33271A;
+      --stage:       #EFF0ED;
+    }
+  }
+  :root[data-theme="dark"] {
+    --ground:      #121A17;
+    --surface:     #1A2420;
+    --surface-sunk:#141D1A;
+    --ink:         #E7EDE9;
+    --muted:       #94A69D;
+    --line:        #2C3A34;
+    --accent:      #7CC0A4;
+    --accent-soft: #21332B;
+    --warn:        #E0A867;
+    --warn-soft:   #33271A;
+    --stage:       #EFF0ED;
+  }
+
+  body {
+    background: var(--ground);
+    color: var(--ink);
+    font-family: "IBM Plex Sans", "Noto Sans TC", -apple-system, "Segoe UI", sans-serif;
+    font-size: 15px;
+    line-height: 1.65;
+    margin: 0;
+    padding: 32px 20px 72px;
+  }
+
+  .gen-shell { max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column; gap: 28px; }
+
+  .gen-head { display: flex; flex-direction: column; gap: 6px; border-bottom: 1px solid var(--line); padding-bottom: 20px; }
+  .gen-eyebrow {
+    font-family: "IBM Plex Mono", monospace;
+    font-size: 11px; font-weight: 500; letter-spacing: .14em; text-transform: uppercase;
+    color: var(--accent);
+  }
+  .gen-head h1 {
+    font-family: "Noto Sans TC", "IBM Plex Sans", sans-serif;
+    font-weight: 700; font-size: 27px; line-height: 1.25; margin: 0; text-wrap: balance;
+    letter-spacing: -0.01em;
+  }
+  .gen-head p { margin: 2px 0 0; color: var(--muted); max-width: 62ch; font-size: 14px; }
+
+  .gen-cols { display: grid; grid-template-columns: minmax(0, 400px) minmax(0, 1fr); gap: 28px; align-items: start; }
+  @media (max-width: 860px) { .gen-cols { grid-template-columns: 1fr; } }
+
+  .gen-panel {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 22px;
+    display: flex; flex-direction: column; gap: 22px;
+  }
+  .gen-panel > h2 {
+    font-size: 12px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase;
+    font-family: "IBM Plex Mono", monospace;
+    color: var(--muted); margin: 0;
+  }
+
+  .gen-field { display: flex; flex-direction: column; gap: 6px; }
+  .gen-field > label { font-size: 13px; font-weight: 500; }
+  .gen-field .gen-hint { font-size: 12px; color: var(--muted); }
+
+  .gen-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 460px) { .gen-pair { grid-template-columns: 1fr; } }
+
+  input[type="text"], input[type="url"], select, textarea {
+    font: inherit;
+    color: var(--ink);
+    background: var(--surface-sunk);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 9px 11px;
+    width: 100%;
+    box-sizing: border-box;
+  }
+  input[type="url"], textarea { font-family: "IBM Plex Mono", monospace; font-size: 12.5px; }
+  input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
+  input[aria-invalid="true"] { border-color: var(--warn); }
+
+  .gen-err { font-size: 12px; color: var(--warn); font-weight: 500; }
+  .gen-err:empty { display: none; }
+
+  .gen-note {
+    display: flex; gap: 9px;
+    background: var(--warn-soft); color: var(--warn);
+    border-radius: 6px; padding: 10px 12px;
+    font-size: 12.5px; line-height: 1.55;
+  }
+  .gen-note:empty { display: none; }
+  .gen-note b { font-weight: 600; }
+
+  /* 預覽舞台永遠是淺色的：小工具是要嵌進 e-info 文章頁（淺色）的，
+     在深色主題下也應該照文章頁的樣子預覽，而不是照這個工具的樣子。 */
+  .gen-stage {
+    background: var(--stage);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 18px 18px 6px;
+  }
+  .gen-stage-label {
+    font-family: "IBM Plex Mono", monospace;
+    font-size: 11px; letter-spacing: .1em; text-transform: uppercase;
+    color: #6B7A73; margin: 0 0 12px;
+  }
+
+  .gen-out { display: flex; flex-direction: column; gap: 12px; }
+  .gen-out textarea { min-height: 190px; resize: vertical; line-height: 1.5; white-space: pre; overflow-x: auto; }
+  .gen-out-bar { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+
+  button.gen-copy {
+    font: inherit; font-weight: 600; font-size: 14px;
+    background: var(--accent); color: #fff;
+    border: 0; border-radius: 6px; padding: 10px 22px; cursor: pointer;
+  }
+  button.gen-copy:hover { filter: brightness(1.08); }
+  :root[data-theme="dark"] button.gen-copy, :root:not([data-theme="light"]) button.gen-copy { color: #0F1714; }
+  @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) button.gen-copy { color: #fff; } }
+
+  .gen-toast { font-size: 13px; color: var(--accent); font-weight: 500; opacity: 0; transition: opacity .15s; }
+  .gen-toast.on { opacity: 1; }
+  @media (prefers-reduced-motion: reduce) { .gen-toast { transition: none; } }
+
+  .gen-steps { margin: 0; padding-left: 1.15em; color: var(--muted); font-size: 13px; }
+  .gen-steps li { margin-bottom: 3px; }
+
+  .gen-fail {
+    background: #7A1F1F; color: #fff; padding: 12px 16px; border-radius: 8px;
+    font-family: "IBM Plex Mono", monospace; font-size: 13px;
+  }
+</style>
+</head>
+<body>
+
+<div class="gen-shell">
+
+  <header class="gen-head">
+    <span class="gen-eyebrow">e-info 文章小工具</span>
+    <h1>前後對比產生器</h1>
+    <p>填四個欄位，產出一段可以直接貼進文章的 HTML。讀者拖動中間的把手就能左右比較兩張照片——常用在衛星影像的災前災後、開發前後。</p>
+  </header>
+
+  <div id="failBanner"></div>
+
+  <div class="gen-cols">
+
+    <!-- ── 左：填表 ── -->
+    <form class="gen-panel" id="form" autocomplete="off">
+      <h2>填寫內容</h2>
+
+      <div class="gen-field">
+        <label for="urlBefore">Before 圖片網址</label>
+        <input type="url" id="urlBefore" placeholder="https://e-info.org.tw/images/….jpg"
+               value="https://e-info.org.tw/images/4beb24a9-569a-49a5-b631-74626e718063.jpg">
+        <span class="gen-hint">圖片要先上傳到 CMS，再把網址貼過來。</span>
+        <span class="gen-err" id="errBefore"></span>
+      </div>
+
+      <div class="gen-field">
+        <label for="urlAfter">After 圖片網址</label>
+        <input type="url" id="urlAfter" placeholder="https://e-info.org.tw/images/….jpg"
+               value="https://e-info.org.tw/images/756dd6d7-cc8e-49d3-aff5-6021889ed0f4.jpg">
+        <span class="gen-err" id="errAfter"></span>
+      </div>
+
+      <div class="gen-field">
+        <label>兩張圖的日期</label>
+        <div class="gen-pair">
+          <input type="text" id="dateBefore" aria-label="Before 日期" placeholder="2025/8/9" value="2025/8/9">
+          <input type="text" id="dateAfter" aria-label="After 日期" placeholder="2026/8/4" value="2026/8/4">
+        </div>
+        <span class="gen-hint">左邊是 Before、右邊是 After。照你想顯示的樣子寫就好。</span>
+      </div>
+
+      <div class="gen-field">
+        <label for="credit">圖片來源</label>
+        <input type="text" id="credit"
+               value="contains modified Copernicus Sentinel data (2025/26), processed by ESA">
+        <span class="gen-hint">會顯示在圖片下方。</span>
+      </div>
+
+      <div class="gen-field">
+        <label for="creditUrl">來源連結（選填）</label>
+        <input type="url" id="creditUrl" placeholder="https://dataspace.copernicus.eu/">
+        <span class="gen-hint">填了的話，來源那行文字會變成可以點的連結。</span>
+        <span class="gen-err" id="errCreditUrl"></span>
+      </div>
+
+      <div class="gen-field">
+        <label for="ratio">顯示比例</label>
+        <select id="ratio">
+          <option value="auto">依 Before 圖自動判斷</option>
+          <option value="16 / 10" selected>16 : 10</option>
+          <option value="16 / 9">16 : 9</option>
+          <option value="3 / 2">3 : 2</option>
+          <option value="4 / 3">4 : 3</option>
+          <option value="1 / 1">1 : 1（正方形）</option>
+        </select>
+        <span class="gen-hint">兩張圖都會被裁切成這個比例，所以請盡量用同尺寸的兩張圖。</span>
+      </div>
+    </form>
+
+    <!-- ── 右：預覽 ── -->
+    <div style="display:flex; flex-direction:column; gap:14px;">
+      <div class="gen-note" id="warnBox"></div>
+      <div class="gen-stage">
+        <p class="gen-stage-label">文章中的樣子</p>
+        <div id="preview"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── 下：產出 ── -->
+  <div class="gen-panel gen-out">
+    <h2>產出的 HTML</h2>
+    <ol class="gen-steps">
+      <li>按「複製 HTML」。</li>
+      <li>在 CMS 編輯文章時切到原始碼／HTML 區塊，貼上。</li>
+      <li>存成草稿，到前台確認滑動器能拉動、兩張圖有對齊。</li>
+    </ol>
+    <textarea id="output" readonly spellcheck="false" aria-label="產出的 HTML"></textarea>
+    <div class="gen-out-bar">
+      <button type="button" class="gen-copy" id="copyBtn">複製 HTML</button>
+      <span class="gen-toast" id="toast" role="status" aria-live="polite"></span>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  /* ══════════════════════════════════════════════════════════════════
+     小工具本體。CSS 與 JS 各只有一份，預覽與產出共用同一份字串，
+     所以預覽看到的就是貼出去的。刻意不使用上面的 CSS 變數——貼進
+     e-info 文章後那些變數並不存在。
+     ══════════════════════════════════════════════════════════════════ */
+
+  const BA_CSS = `
+.ba-wrapper {
+  max-width: 700px; width: 100%; margin: 0 auto;
+  font-family: -apple-system, "Segoe UI", "Microsoft JhengHei", sans-serif;
+}
+.ba-slider-container {
+  position: relative; width: 100%;
+  aspect-ratio: var(--ba-ratio, 16 / 10);
+  --ba-pos: 50%;
+  margin: 20px auto; overflow: hidden; border-radius: 12px;
+  user-select: none; -webkit-user-select: none;
+  /* pan-y（原版是 none）：手指上下滑仍然可以捲動文章，左右滑才是拉滑桿 */
+  touch-action: pan-y;
+}
+.ba-img-wrap { position: absolute; inset: 0; }
+.ba-img-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none; }
+.ba-after-wrap { z-index: 1; }
+.ba-before-wrap { z-index: 2; clip-path: inset(0 calc(100% - var(--ba-pos)) 0 0); }
+.ba-label, .ba-date-label {
+  position: absolute; z-index: 3; pointer-events: none;
+  padding: 4px 12px; border-radius: 20px;
+  background: rgba(0,0,0,0.55); color: #fff; letter-spacing: 0.5px;
+}
+.ba-label { top: 12px; font-size: 13px; font-weight: 600; }
+.ba-date-label { bottom: 12px; font-size: 12px; font-weight: 500; }
+.ba-label-before, .ba-date-before { left: 12px; }
+.ba-label-after, .ba-date-after { right: 12px; }
+.ba-divider {
+  position: absolute; top: 0; bottom: 0; left: var(--ba-pos);
+  width: 4px; background: #fff; transform: translateX(-50%);
+  z-index: 4; pointer-events: none; box-shadow: 0 0 6px rgba(0,0,0,0.4);
+}
+.ba-handle {
+  position: absolute; top: 50%; left: var(--ba-pos);
+  width: 44px; height: 44px; background: #fff; border-radius: 50%;
+  transform: translate(-50%, -50%); z-index: 5;
+  display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.35); pointer-events: none;
+}
+.ba-handle::before, .ba-handle::after { content: ''; border-style: solid; width: 0; height: 0; }
+.ba-handle::before { border-width: 6px 8px 6px 0; border-color: transparent #555 transparent transparent; margin-right: 4px; }
+.ba-handle::after  { border-width: 6px 0 6px 8px; border-color: transparent transparent transparent #555; margin-left: 4px; }
+.ba-slider-container:has(.ba-range:focus-visible) .ba-handle { box-shadow: 0 0 0 3px #2E6B57, 0 2px 8px rgba(0,0,0,0.35); }
+.ba-range {
+  position: absolute; inset: 0; width: 100%; height: 100%; margin: 0;
+  opacity: 0; cursor: ew-resize; z-index: 6;
+  -webkit-appearance: none; appearance: none; touch-action: none;
+}
+.ba-caption { text-align: center; font-size: 12px; color: #888; margin-top: -8px; margin-bottom: 16px; }
+.ba-caption a { color: inherit; }
+`.trim();
+
+  /* ponytail: 原版另外寫了 mousedown/touchmove 的拖曳程式，但那段永遠不會執行——
+     透明的 input[type=range] 是 z-index 6、蓋滿整個容器，所有指標事件都被它接走
+     （容器的 handler 開頭就 `if (e.target === range) return`，把手又在它下面）。
+     實際在動的一直是原生 range：滑鼠拖曳、點擊定位、觸控、鍵盤左右鍵都內建。
+     所以整段刪掉、行為不變，剩下這幾行。 */
+  function baInit() {
+    document.querySelectorAll('.ba-slider-container:not([data-ba-ready])').forEach(function (box) {
+      box.setAttribute('data-ba-ready', '1');
+      var range = box.querySelector('.ba-range');
+      var apply = function () { box.style.setProperty('--ba-pos', range.value + '%'); };
+      range.addEventListener('input', apply);
+      apply();
+    });
+  }
+
+  /* ══════════════════════════════════════════════════════════════════
+     產生器
+     ══════════════════════════════════════════════════════════════════ */
+
+  var ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return ESC[c]; }); }
+
+  // 只收 http/https。順手擋掉 javascript: 那類貼進來會變成攻擊面的網址。
+  function cleanUrl(raw) {
+    var u = String(raw == null ? '' : raw).trim();
+    if (!u) return '';
+    return /^https?:\/\/\S+$/i.test(u) ? u : null;   // null = 填了但不合法
+  }
+
+  // 預覽區要跟貼出去的結果長得一樣，所以直接把同一份 CSS 掛進這一頁。
+  document.head.appendChild(
+    Object.assign(document.createElement('style'), { textContent: BA_CSS }));
+
+  const BA_HTML = `
+<div class="ba-wrapper">
+  <div class="ba-slider-container" style="--ba-ratio: {{RATIO}};">
+    <div class="ba-img-wrap ba-after-wrap">
+      <img src="{{AFTER_URL}}" alt="After：{{AFTER_DATE}}" loading="lazy">
+    </div>
+    <div class="ba-img-wrap ba-before-wrap">
+      <img src="{{BEFORE_URL}}" alt="Before：{{BEFORE_DATE}}" loading="lazy">
+    </div>
+    <div class="ba-label ba-label-before">BEFORE</div>
+    <div class="ba-label ba-label-after">AFTER</div>
+    <div class="ba-date-label ba-date-before">{{BEFORE_DATE}}</div>
+    <div class="ba-date-label ba-date-after">{{AFTER_DATE}}</div>
+    <div class="ba-divider"></div>
+    <div class="ba-handle"></div>
+    <input type="range" min="0" max="100" value="50" step="0.1" class="ba-range" aria-label="拖動以比較前後兩張圖">
+  </div>{{CAPTION}}
+</div>`.trim();
+
+  const BA_CAPTION = `
+  <p class="ba-caption">圖片來源：{{CREDIT}}</p>`;
+
+  // 一次掃過去就好：填進去的值不會再被當成樣板重掃，所以使用者打的字裡就算
+  // 出現 {{...}} 也只是普通文字。
+  function fill(tpl, map) {
+    return tpl.replace(/\{\{(\w+)\}\}/g, function (whole, key) {
+      return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : whole;
+    });
+  }
+
+  function buildWidget(v) {
+    var credit = v.creditUrl
+      ? '<a href="' + esc(v.creditUrl) + '" target="_blank" rel="noopener">' + esc(v.credit) + '</a>'
+      : esc(v.credit);
+    return fill(BA_HTML, {
+      RATIO: esc(v.ratio),
+      BEFORE_URL: esc(v.urlBefore), AFTER_URL: esc(v.urlAfter),
+      BEFORE_DATE: esc(v.dateBefore), AFTER_DATE: esc(v.dateAfter),
+      CAPTION: v.credit ? fill(BA_CAPTION, { CREDIT: credit }) : ''
+    });
+  }
+
+  function buildSnippet(v) {
+    return '<style>\n' + BA_CSS + '\n</style>\n\n' +
+           buildWidget(v) + '\n\n' +
+           '<script>\n' + baInit.toString() + '\nbaInit();\n<\/script>';
+  }
+
+  /* ── 表單接線 ── */
+
+  var $ = function (id) { return document.getElementById(id); };
+  var fields = ['urlBefore', 'urlAfter', 'dateBefore', 'dateAfter', 'credit', 'creditUrl', 'ratio'];
+  var autoRatio = '16 / 10';   // 「自動」量到之前的暫用值
+
+  function readForm() {
+    var before = cleanUrl($('urlBefore').value);
+    var after = cleanUrl($('urlAfter').value);
+    var creditUrl = cleanUrl($('creditUrl').value);
+    var chosen = $('ratio').value;
+    return {
+      urlBefore: before || '', urlAfter: after || '',
+      badBefore: before === null, badAfter: after === null, badCreditUrl: creditUrl === null,
+      dateBefore: $('dateBefore').value.trim(),
+      dateAfter: $('dateAfter').value.trim(),
+      credit: $('credit').value.trim(),
+      creditUrl: creditUrl || '',
+      ratio: chosen === 'auto' ? autoRatio : chosen
+    };
+  }
+
+  function flagError(inputId, errId, bad, msg) {
+    $(inputId).setAttribute('aria-invalid', bad ? 'true' : 'false');
+    $(errId).textContent = bad ? msg : '';
+  }
+
+  var BAD_URL = '網址要以 http:// 或 https:// 開頭。';
+
+  // 兩張圖的原始比例差太多 → cover 會把它們裁成不一樣的範圍，對比就對不齊了。
+  function checkFraming(v) {
+    var box = $('warnBox');
+    if (!v.urlBefore || !v.urlAfter) { box.innerHTML = ''; return; }
+    var loaded = 0, ratios = [];
+    [v.urlBefore, v.urlAfter].forEach(function (src, i) {
+      var probe = new Image();
+      probe.onload = function () {
+        ratios[i] = probe.naturalWidth / probe.naturalHeight;
+        if (++loaded === 2) verdict();
+      };
+      probe.onerror = function () { if (++loaded === 2) verdict(); };
+      probe.src = src;
+    });
+    function verdict() {
+      if (!ratios[0] || !ratios[1]) { box.innerHTML = ''; return; }
+      var diff = Math.abs(ratios[0] - ratios[1]) / ratios[0];
+      box.innerHTML = diff > 0.02
+        ? '<span>⚠︎</span><span><b>兩張圖的長寬比不一樣</b>（' + ratios[0].toFixed(2) + ' vs ' +
+          ratios[1].toFixed(2) + '）。它們會被裁掉不同的範圍，讀者拉滑桿時地景會對不上。' +
+          '建議回去把兩張圖裁成一樣的尺寸再上傳。</span>'
+        : '';
+    }
+  }
+
+  function measureAuto(v, then) {
+    if ($('ratio').value !== 'auto' || !v.urlBefore) { then(); return; }
+    var probe = new Image();
+    probe.onload = function () {
+      autoRatio = probe.naturalWidth + ' / ' + probe.naturalHeight;
+      then();
+    };
+    probe.onerror = then;
+    probe.src = v.urlBefore;
+  }
+
+  function render() {
+    var v = readForm();
+    flagError('urlBefore', 'errBefore', v.badBefore, BAD_URL);
+    flagError('urlAfter', 'errAfter', v.badAfter, BAD_URL);
+    flagError('creditUrl', 'errCreditUrl', v.badCreditUrl, BAD_URL);
+
+    measureAuto(v, function () {
+      v.ratio = $('ratio').value === 'auto' ? autoRatio : $('ratio').value;
+      $('preview').innerHTML = buildWidget(v);
+      baInit();
+      $('output').value = buildSnippet(v);
+    });
+    checkFraming(v);
+  }
+
+  fields.forEach(function (id) {
+    $(id).addEventListener('input', render);
+    $(id).addEventListener('change', render);
+  });
+
+  /* ── 複製 ── */
+  function toast(msg) {
+    var t = $('toast');
+    t.textContent = msg;
+    t.classList.add('on');
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(function () { t.classList.remove('on'); }, 2200);
+  }
+
+  $('copyBtn').addEventListener('click', function () {
+    var box = $('output');
+    box.select();
+    // 剪貼簿 API 在內嵌的頁面裡不一定拿得到權限，所以留舊招當退路，
+    // 兩條都不成就讓文字保持選取狀態、請他自己按 Ctrl+C。
+    var fallback = function () {
+      try {
+        if (document.execCommand('copy')) { toast('已複製'); return; }
+      } catch (e) { /* 落到下一行 */ }
+      toast('已幫你選取，請按 Ctrl+C（Mac 是 ⌘C）複製');
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(box.value).then(function () { toast('已複製'); }, fallback);
+    } else {
+      fallback();
+    }
+  });
+
+  /* ── 自我檢查：跑不過就在頁面上掛紅條，不要靜靜地壞掉 ── */
+  (function selfCheck() {
+    var problems = [];
+    function want(cond, label) { if (!cond) problems.push(label); }
+
+    want(esc('<a href="x">&') === '&lt;a href=&quot;x&quot;&gt;&amp;', 'esc 沒有把角括號/引號/&amp; 換掉');
+    want(esc("O'Brien") === 'O&#39;Brien', 'esc 沒有處理單引號');
+    want(cleanUrl(' https://e-info.org.tw/a.jpg ') === 'https://e-info.org.tw/a.jpg', 'cleanUrl 沒有去掉前後空白');
+    want(cleanUrl('javascript:alert(1)') === null, 'cleanUrl 放行了 javascript: 網址');
+    want(cleanUrl('e-info.org.tw/a.jpg') === null, 'cleanUrl 放行了沒有通訊協定的網址');
+    want(cleanUrl('') === '', 'cleanUrl 應該把空字串當成沒填、不是不合法');
+
+    var sample = buildWidget({
+      urlBefore: 'https://x/b.jpg', urlAfter: 'https://x/a.jpg',
+      dateBefore: '2025/8/9', dateAfter: '2026/8/4',
+      credit: 'ESA & "Copernicus"', creditUrl: '', ratio: '16 / 10'
+    });
+    want(sample.indexOf('ESA &amp; &quot;Copernicus&quot;') > -1, '來源文字沒有被跳脫');
+    want(sample.indexOf('<a href') === -1, '沒填來源連結卻產生了 <a>');
+    want(buildWidget({
+      urlBefore: 'https://x/b.jpg', urlAfter: 'https://x/a.jpg', dateBefore: '', dateAfter: '',
+      credit: '來源', creditUrl: 'https://x/', ratio: '1 / 1'
+    }).indexOf('<a href="https://x/" target="_blank" rel="noopener">來源</a>') > -1, '來源連結沒有接成 <a>');
+    want(buildWidget({
+      urlBefore: '', urlAfter: '', dateBefore: '', dateAfter: '',
+      credit: '', creditUrl: '', ratio: '16 / 10'
+    }).indexOf('ba-caption') === -1, '沒填來源時不該留下空的來源那行');
+
+    var snip = buildSnippet({
+      urlBefore: 'https://x/b.jpg', urlAfter: 'https://x/a.jpg', dateBefore: 'A', dateAfter: 'B',
+      credit: '', creditUrl: '', ratio: '16 / 10'
+    });
+    want(snip.indexOf('<style>') === 0, '產出的第一段不是 <style>');
+    want(snip.indexOf('baInit();') > -1, '產出漏掉了啟動小工具的那一行');
+    want(snip.indexOf('--ba-pos') > -1, '產出漏掉了滑桿位置的樣式');
+
+    if (problems.length) {
+      $('failBanner').innerHTML = '<div class="gen-fail">自我檢查沒過（' + problems.length +
+        ' 項），產出的 HTML 可能有問題，先別用：<br>· ' + problems.map(esc).join('<br>· ') + '</div>';
+    }
+  })();
+
+  render();
+})();
+</script>
+
+</body>
+</html>

@@ -1,0 +1,8 @@
+# Pin the major version: mcp 2.0.0 removed `mcp.server.fastmcp`.
+# Moving to 2.x is separate work (the API moved), requiring changes to server.py's import and tool registration.
+mcp>=1.2.0,<2
+httpx>=0.27
+# submit_gdoc.py uses it to sign the service account's RS256 JWT (reading Google Docs)
+cryptography>=42
+# Compresses images over 2 MB to under 2 MB before upload (submit_docx.shrink)
+Pillow>=10

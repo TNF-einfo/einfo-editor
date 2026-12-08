@@ -1,0 +1,26 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.log
+node_modules/
+*.mcpb
+package-lock.json
+
+# Renderer binaries bundled in the .mcpb (large files, added at pack time, kept out of git)
+mcpb/bin/
+
+# PyInstaller output (freeze/build_submit.py's product is in dist/) and its dedicated clean venv
+build/
+dist/
+*.spec
+.venv-build/
+
+# Release folder published to einfo-dist (two Mac binaries, the Windows zip, latest.json and its signature)
+release/
+
+# The maintainer's local planning notes
+HANDOFF.md
