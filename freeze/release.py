@@ -6,7 +6,8 @@
     python freeze/release.py manifest <release folder> --cms-site {test,prod} [--min-shell X] [--disabled text]   # make latest.json (min_shell defaults to 0.10.0 and may not be lower; prod needs >= 0.11.0)
     python freeze/release.py sign <release folder> [--key key file]   # signed by the maintainer in person: terminal or SSH, passphrase typed on the keyboard
     python freeze/release.py upload <release folder> --notes one-line change [--draft] [--dry-run]   # only five files allowed; verify the signature, rescan, then gh release create (--draft: not published, for a check first)
-    python freeze/release.py verify <version>                   # download from the public URL without GitHub credentials, verify signature and SHA-256, then run the shell with an empty cache
+    python freeze/release.py verify <version>                   # download from the public URL without GitHub credentials, verify signature and SHA-256, then run the shell with an empty cache;
+                                                                # and reminds you (read through gh) when the public source repo does not match this release
     python freeze/release.py --selftest                         # no network
 
 The release folder (e.g. `release/pipeline-v0.10.0/`, gitignored) holds only five files: two Mac binaries, the Windows zip, `latest.json` and `latest.json.sig`.
@@ -34,6 +35,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 REPO = "TNF-einfo/einfo-cms-mcp"
 DIST_REPO = "TNF-einfo/einfo-dist"
 DIST_URL = "https://github.com/" + DIST_REPO
+PUBLIC_REPO = "TNF-einfo/einfo-editor"        # the public source: each release's tracked files, exported as one commit
 # Only these accounts are allowed in the push activity (release step 0). An account without two-step verification that pushed also stops the release for a check
 MAINTAINERS = {"gassao1998"}
 WIN_ZIP = "einfo-submit-windows-x64-py.zip"   # official embeddable Python + packages + sources, assembled by freeze/build_win_py.py
@@ -380,16 +382,18 @@ def preflight(mac_run):
 
 # ---------- Subcommands ----------
 def binary_version(zip_blob=None):
-    """VERSION from submit_docx.py: the source copy; if the Windows zip's bytes are given, the copy inside the zip (read directly with zipfile, not unpacked)."""
+    """VERSION from einfo_submit.py: the source copy; if the Windows zip's bytes are given, the copy inside the zip (read directly with zipfile, not unpacked),
+    which must also hold submit_docx.py, the entry the shells run."""
     if zip_blob is None:
-        text = (ROOT / "submit_docx.py").read_text(encoding="utf-8")
+        text = (ROOT / "einfo_submit.py").read_text(encoding="utf-8")
     else:
         with zipfile.ZipFile(io.BytesIO(zip_blob)) as z:
-            if "submit_docx.py" not in z.namelist():
-                die("no submit_docx.py in the Windows zip, so it was assembled wrongly (freeze/build_win_py.py)")
-            text = z.read("submit_docx.py").decode("utf-8")
+            missing = [n for n in ("einfo_submit.py", "submit_docx.py") if n not in z.namelist()]
+            if missing:
+                die("no %s in the Windows zip, so it was assembled wrongly (freeze/build_win_py.py)" % " or ".join(missing))
+            text = z.read("einfo_submit.py").decode("utf-8")
     m = re.search(r'^VERSION = "(\d+\.\d+\.\d+)"', text, re.M)
-    return m.group(1) if m else die("VERSION not found in submit_docx.py")
+    return m.group(1) if m else die("VERSION not found in einfo_submit.py")
 
 
 def cmd_manifest(folder, min_shell, cms_site, disabled):
@@ -397,7 +401,7 @@ def cmd_manifest(folder, min_shell, cms_site, disabled):
     version, head = binary_version(), run("git", "rev-parse", "HEAD")
     got = binary_version(files[WIN_ZIP]) if WIN_ZIP in files else version   # the sources inside the zip must be the same version as this copy
     if got != version:
-        die("submit_docx.py in the Windows zip is %s, but the source is %s" % (got, version))
+        die("einfo_submit.py in the Windows zip is %s, but the source is %s" % (got, version))
     shell = json.loads((ROOT / "mcpb" / "manifest.json").read_text(encoding="utf-8"))["version"]
     doc = build_manifest(files, version, head, min_shell, shell, cms_site, disabled)
     (folder / "latest.json").write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
@@ -460,6 +464,37 @@ def fetch_public(url):
         return r.read()
 
 
+def public_sync_note(commit, public_tree=None, git=None):
+    """None when the public source repo's main holds exactly the files of `commit` (the release's source_commit: the export
+    copies every tracked file, so the two git trees are equal), else the note verify prints. Only a note: the export is a
+    separate step, and verify never pushes anything.
+    Whether to export is read from git history, not from version numbers: only a release whose history contains the public
+    repo's last export may go over it. A release cut from an older line (a fix on an old release branch, say) can lack a later
+    cleanup of names and hosts, and exporting it would publish what the cleanup removed. The public repo's commits are not in
+    this history, so a tree stands for the commit it came from; a commit that returns to an earlier tree (a revert) looks the
+    same as that earlier one."""
+    public_tree = public_tree or (lambda: run("gh", "api", "repos/%s/commits/main" % PUBLIC_REPO, "--jq", ".commit.tree.sha"))
+    git = git or (lambda *a: run("git", *a))
+    try:
+        local, public = git("rev-parse", commit + "^{tree}"), public_tree()
+        if not all(re.fullmatch(r"[0-9a-f]{40}", t) for t in (local, public)):   # an empty or odd answer proves nothing either way
+            die("unexpected tree ids %r and %r" % (local, public))
+        if local == public:
+            return None
+        if public in git("log", "--format=%T", commit).split():                # a tree in this release's history
+            return ("the public repo %s has an earlier export of this release's line: export this release (%s) there by the "
+                    "public sync steps, leak scan included, then run verify again" % (PUBLIC_REPO, commit[:7]))
+        elsewhere = public in git("log", "--branches", "--tags", "--remotes", "--format=%T").split()
+    except (SystemExit, OSError) as e:                       # run() stops with SystemExit; OSError: gh or git is missing
+        why = (str(e).splitlines() or [""])[0].removeprefix("Stopped: ")   # one line; verify itself did not stop
+        return "could not compare the public repo %s with %s (%s); check it by hand" % (PUBLIC_REPO, commit[:7], why)
+    if elsewhere:
+        return ("the public repo %s holds an export that this release (%s) does not contain: the release is older or from another "
+                "line, so do not export it there" % (PUBLIC_REPO, commit[:7]))
+    return ("the public repo %s matches no commit here (edited by hand, or refs not fetched): compare it with this release (%s) "
+            "by hand before exporting anything" % (PUBLIC_REPO, commit[:7]))
+
+
 def cmd_verify(version):
     tag = "pipeline-v" + version
     blobs = {n: fetch_public("%s/releases/download/%s/%s" % (DIST_URL, tag, n)) for n in UPLOADS}   # the placeholder entry has no file: not fetched and not verified
@@ -484,6 +519,9 @@ def cmd_verify(version):
     if problems:
         die("; ".join(problems))
     print("%s verified" % tag)
+    note = public_sync_note(json.loads(blobs["latest.json"]).get("source_commit") or "")   # a missing field only makes it "could not compare"
+    if note:
+        print("Reminder: " + note)
 
 
 # ---------- Self-test ----------
@@ -515,7 +553,8 @@ def _selftest():
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:   # the Windows entry is a zip, and the sources inside are plaintext
             z.writestr("cms.py", "q = '%s'\n" % CANARY)
-            z.writestr("submit_docx.py", 'VERSION = "0.9.0"\n')
+            z.writestr("einfo_submit.py", 'VERSION = "0.9.0"\n')
+            z.writestr("submit_docx.py", "import einfo_submit\n")
         files[WIN_ZIP] = buf.getvalue()
         for n, b in files.items():
             (rel / n).write_bytes(b)
@@ -530,10 +569,18 @@ def _selftest():
         # latest.json carries an extra windows-x64 placeholder for old shells; it is not in UPLOADS and not in the folder, so the previous line still passes (it does not count as a missing file)
         assert doc["assets"]["windows-x64"] == OLD_SHELL_PLACEHOLDER["windows-x64"], doc["assets"]
         assert set(doc["assets"]) == set(PKEYS.values()) | {"windows-x64"} and "einfo-submit-windows-x64.exe" not in UPLOADS
-        # scan treats a zip as unpacked, and the canary is found in the unpacked cms.py; manifest reads the version from submit_docx.py inside the zip
+        # scan treats a zip as unpacked, and the canary is found in the unpacked cms.py; manifest reads the version from einfo_submit.py inside the zip
         items, unpacked = entries(rel / WIN_ZIP)
         assert unpacked and any(CANARY.encode() in b for w, b in items if w != "whole file"), [w for w, b in items]
         assert binary_version(files[WIN_ZIP]) == "0.9.0"
+        buf = io.BytesIO()                                # a zip without submit_docx.py, the entry the shells run, is refused
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("einfo_submit.py", 'VERSION = "0.9.0"\n')
+        try:
+            binary_version(buf.getvalue())
+            raise AssertionError("a zip without submit_docx.py was accepted")
+        except SystemExit as e:
+            assert "submit_docx.py" in str(e), e
         # The pre-sign and pre-upload checks also look at the placeholder and min_shell: a hand edit of latest.json that drops the placeholder or lowers min_shell must be blocked
         for edit, want in ((lambda d: d["assets"].pop("windows-x64"), "windows-x64 placeholder"),
                            (lambda d: d.update(min_shell="0.9.4"), "min_shell is below")):
@@ -635,6 +682,32 @@ def _selftest():
             z.writestr("word/document.xml", b"<w:t>ya29." + b"a0AfH6SMBq7Lk2Zt9WcVb3Np1Hd8Xr</w:t>")
         got = scan_blobs(list(walk("x.docx", buf.getvalue())), [])
         assert "x.docx/word/document.xml" in got.get("Google access token", []), got
+    # verify's note about the public source repo, never a failure: the same tree is no note; a tree from this release's history
+    # means export it; a tree from elsewhere means do not; a tree found nowhere, or a repo that cannot be read, means check by hand
+    commit, t_rel, t_old, t_side, t_none = "a" * 40, "1" * 40, "2" * 40, "3" * 40, "4" * 40
+
+    def git(*a):                                          # answers only the calls expected for this release commit
+        answers = {("rev-parse", commit + "^{tree}"): t_rel, ("log", "--format=%T", commit): t_rel + "\n" + t_old,
+                   ("log", "--branches", "--tags", "--remotes", "--format=%T"): "\n".join((t_rel, t_old, t_side))}
+        return answers[a]
+
+    def no_commit(*a):                                    # the release commit is not in this clone
+        die("git rev-parse failed: fatal: ambiguous argument")
+    assert public_sync_note(commit, lambda: t_rel, git) is None
+    assert "export this release (aaaaaaa) there" in public_sync_note(commit, lambda: t_old, git)
+    assert "do not export it" in public_sync_note(commit, lambda: t_side, git)
+    assert "by hand before exporting" in public_sync_note(commit, lambda: t_none, git)
+    assert "could not compare" in public_sync_note(commit, lambda: "", git)       # gh answered without a tree id
+    assert "could not compare" in public_sync_note(commit, lambda: t_rel, no_commit)
+
+    def unreadable():
+        die("gh api failed: HTTP 404\nsecond line")
+
+    def missing():
+        raise FileNotFoundError("gh")
+    got = public_sync_note(commit, unreadable, git)
+    assert "could not compare" in got and "HTTP 404" in got and "\n" not in got and "Stopped" not in got, got
+    assert "could not compare" in public_sync_note(commit, missing, git)
     print("ok")
 
 

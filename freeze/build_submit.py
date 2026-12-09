@@ -1,4 +1,4 @@
-"""Freeze the submit pipeline (`submit_docx.py`) into a single executable, released to einfo-dist.
+"""Freeze the submit pipeline (`einfo_submit.py`) into a single executable, released to einfo-dist.
 
     python freeze/build_submit.py          # produces the file for whichever platform it runs on (PyInstaller cannot cross-compile)
 
@@ -20,6 +20,8 @@ import platform
 import subprocess
 import sys
 import venv
+
+from build_win_py import SOURCES   # same folder: this script runs as `python freeze/build_submit.py`
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 VENV = ROOT / ".venv-build"
@@ -58,7 +60,10 @@ def main():
            "--exclude-module", "numpy",
            # Bundle the template too: only then can the frozen binary run --selfcheck (the release smoke test)
            "--add-data", f"{ROOT / 'templates' / '交稿模板.docx'}{sep}templates",
-           str(ROOT / "submit_docx.py")]
+           # The selftests --selfcheck runs live in tests/: name exactly the ones the Windows build ships (one list), so the
+           # tests of tools outside the submit program never get in
+           *[x for s in SOURCES if s.startswith("tests/test_") for x in ("--hidden-import", s.removesuffix(".py").replace("/", "."))],
+           str(ROOT / "einfo_submit.py")]
     print("[build] >>", " ".join(cmd))
     if subprocess.run(cmd, cwd=str(ROOT)).returncode:
         raise SystemExit("[build] PyInstaller failed")

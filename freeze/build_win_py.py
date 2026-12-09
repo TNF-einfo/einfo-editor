@@ -6,6 +6,7 @@ Smart App Control blocks unsigned PyInstaller exes; the official Python is signe
 The embeddable's URL and SHA-256 are pinned here; wheels follow the hashes in freeze/requirements-runtime-win.txt and are unpacked directly after downloading from PyPI (no pip install,
 which would produce .pyc files and direct_url.json). Everything goes in one folder: the embeddable's default ._pth contains the "." line, so imports work. Standard library only.
 """
+import ast
 import hashlib
 import json
 import re
@@ -23,8 +24,15 @@ PY_URL = "https://www.python.org/ftp/python/3.14.10/python-3.14.10-embed-amd64.z
 PY_SHA256 = "90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea4159"
 WHEEL_TAGS = ("-cp314-cp314-win_amd64.whl", "-py3-none-any.whl", "-py2.py3-none-any.whl")
 LOCK = ROOT / "freeze" / "requirements-runtime-win.txt"
-SOURCES = ("submit_docx.py", "submit_gdoc.py", "cms.py", "browser_session.py", "ga_report.py", "style_check.py", "gdoc_originals.py")
+SOURCES = ("einfo_submit.py", "submit_gdoc.py", "cms.py", "browser_session.py", "ga_report.py", "style_check.py", "gdoc_originals.py",
+           "submit_docx.py",          # the entry the shells run (py/submit_docx.py); it runs einfo_submit.py
+           # the selftests ship too: --selfcheck runs them, after every update on the editors' machines and in the smoke test
+           "tests/__init__.py", "tests/test_einfo_submit.py", "tests/test_submit_gdoc.py", "tests/test_cms.py",
+           "tests/test_browser_session.py", "tests/test_ga_report.py", "tests/test_style_check.py", "tests/test_gdoc_originals.py")
 TEMPLATE = ROOT / "templates" / "交稿模板.docx"
+# The zip holds it under an ASCII name, like everything else in it: the shells unpack with tar.exe, which on a Windows set to
+# the UTF-8 code page (65001) skips a CJK file name and then fails the whole unpack. tests/test_einfo_submit.py looks for it.
+ZIP_TEMPLATE = "templates/submission-template.docx"
 OUT = ROOT / "dist" / "einfo-submit-windows-x64-py.zip"
 STAMP = (1980, 1, 1, 0, 0, 0)        # fixed timestamps inside the zip, so the same sources produce the same hash
 
@@ -65,6 +73,11 @@ def pick_wheel(files, hashes):
     return ok[0] if ok else None
 
 
+def non_ascii(stage):
+    """Paths under the stage folder that are not plain ASCII; the zip must have none (see ZIP_TEMPLATE)."""
+    return sorted(p.relative_to(stage).as_posix() for p in stage.rglob("*") if not p.relative_to(stage).as_posix().isascii())
+
+
 def write_zip(stage, out):
     out.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
@@ -77,24 +90,54 @@ def write_zip(stage, out):
 
 
 def smoke(out, td):
-    """Unpack into another folder, run the self-check and version with the python.exe inside, and compare against the source's VERSION."""
+    """Unpack into another folder and run the self-check with the python.exe inside through submit_docx.py, the entry the
+    shells run; both entries must print the source's VERSION."""
     check = td / "check"
     with zipfile.ZipFile(out) as z:
         z.extractall(check)
     py = check / "python.exe"
-    run = lambda *a: subprocess.run([str(py), "-B", "-X", "utf8", str(check / "submit_docx.py"), *a],
-                                    capture_output=True, cwd=check, timeout=300)
-    sc = run("--selfcheck")
+    run = lambda entry, *a: subprocess.run([str(py), "-B", "-X", "utf8", str(check / entry), *a],
+                                           capture_output=True, cwd=check, timeout=300)
+    sc = run("submit_docx.py", "--selfcheck")
     if sc.returncode != 0:
         sys.exit("smoke test: --selfcheck failed\n" + sc.stderr.decode("utf-8", "replace")[-2000:])
-    ver = run("--version").stdout.decode().strip()
-    want = re.search(r'^VERSION = "([^"]+)"', (ROOT / "submit_docx.py").read_text(encoding="utf-8"), re.M).group(1)
-    if ver != want:
-        sys.exit(f"smoke test: --version printed {ver!r}, but the source says {want}")
-    return ver
+    want = re.search(r'^VERSION = "([^"]+)"', (ROOT / "einfo_submit.py").read_text(encoding="utf-8"), re.M).group(1)
+    for entry in ("submit_docx.py", "einfo_submit.py"):
+        ver = run(entry, "--version").stdout.decode().strip()
+        if ver != want:
+            sys.exit(f"smoke test: {entry} --version printed {ver!r}, but the source says {want}")
+    return want
+
+
+def local_modules(entry="submit_docx"):
+    """The repo's own modules the submit program can import, from any import statement (function bodies too). Each must be in
+    SOURCES: the Windows build has no others, so a missing one fails only at the line that needs it (cms.tag_page once
+    needed cc_images, and related posts silently never attached on Windows)."""
+    def file_of(name):                                     # a module file, or a package's __init__.py, or None for others
+        base = ROOT / name.replace(".", "/")
+        return next((p for p in (base.with_suffix(".py"), base / "__init__.py") if p.is_file()), None)
+
+    seen, todo = set(), [entry]
+    while todo:
+        name = todo.pop()
+        parts = name.split(".")
+        todo += [".".join(parts[:i]) for i in range(1, len(parts))]   # importing tests.test_x runs tests/__init__.py first
+        path = file_of(name)
+        if name in seen or path is None:
+            continue
+        seen.add(name)
+        for n in ast.walk(ast.parse(path.read_bytes())):     # bytes: the parser handles a BOM or coding line, as Python does
+            if isinstance(n, ast.Import):
+                todo += [a.name for a in n.names]
+            elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
+                todo += [n.module] + ["%s.%s" % (n.module, a.name) for a in n.names]   # from pkg import submodule
+    return {file_of(name).relative_to(ROOT).as_posix() for name in seen}
 
 
 def main():
+    missing = local_modules() - set(SOURCES)
+    if missing:
+        sys.exit("SOURCES lacks modules the submit program imports: %s" % ", ".join(sorted(missing)))
     lock = locked(LOCK.read_text(encoding="utf-8"))
     with tempfile.TemporaryDirectory() as tmp:
         td = Path(tmp)
@@ -112,13 +155,18 @@ def main():
             fetch(w["url"], whl, w["digests"]["sha256"])
             with zipfile.ZipFile(whl) as z:
                 z.extractall(stage)
+        if (stage / "tests").exists():                   # the selftests' package would mix with a wheel's own top-level tests/
+            sys.exit("a runtime wheel ships a top-level tests/ package, which would collide with the selftests")
         for s in SOURCES:
+            (stage / s).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / s, stage / s)
         (stage / "templates").mkdir()
-        shutil.copy2(TEMPLATE, stage / "templates" / TEMPLATE.name)
+        shutil.copy2(TEMPLATE, stage / ZIP_TEMPLATE)
         bad = [p.relative_to(stage).as_posix() for p in stage.rglob("*") if p.name in (".env", "__pycache__")]
         if bad:
             sys.exit(f"files that must not be in the package: {bad}")
+        if non_ascii(stage):
+            sys.exit(f"file names tar.exe cannot unpack on a UTF-8 code page: {non_ascii(stage)}")
         write_zip(stage, OUT)
         ver = smoke(OUT, td)
     print(f"{OUT} ({OUT.stat().st_size:,} bytes, SHA-256 {sha256(OUT)}), smoke test passed, submit program {ver}")
@@ -134,6 +182,14 @@ def _selftest():
     assert pick_wheel(files, {"a" * 64})["filename"].endswith("none-any.whl")
     assert pick_wheel(files, {"c" * 64, "d" * 64}) is None, "Mac wheels and source distributions are rejected"
     assert pick_wheel(files, set()) is None, "hashes missing from the lock file are rejected"
+    assert local_modules() == set(SOURCES), "SOURCES and the modules the submit program imports differ: missing %s, unused %s" % (
+        sorted(local_modules() - set(SOURCES)), sorted(set(SOURCES) - local_modules()))
+    with tempfile.TemporaryDirectory() as d:                 # the zip may hold only ASCII names
+        (Path(d) / "templates").mkdir()
+        for name in ("einfo_submit.py", ZIP_TEMPLATE, "templates/交稿模板.docx"):
+            (Path(d) / name).write_bytes(b"")
+        assert non_ascii(Path(d)) == ["templates/交稿模板.docx"], non_ascii(Path(d))
+    assert ZIP_TEMPLATE.isascii()
     print("build_win_py selftest ok")
 
 

@@ -23,7 +23,6 @@ import os from "node:os";
 import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import zlib from "node:zlib";
 import { childEnv, command, listTools, serial, spawnRaw } from "./run_submit.mjs";
 
 export const DIST = "https://github.com/TNF-einfo/einfo-dist";
@@ -382,12 +381,22 @@ if (cmd === "--tool") say({ tool: name, args: JSON.parse(raw), version: "${ver}"
   cms: process.env.CMS_GRAPHQL_URL, allow: process.env.EINFO_ALLOW_PROD });
 `;
 
+// CRC-32 of a zip entry, by hand: zlib.crc32 needs Node 20.15, and the bundle's manifest accepts Node 18
+function crc32(buf) {
+  let c = ~0;
+  for (const b of buf) {
+    c ^= b;
+    for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xEDB88320 & -(c & 1));
+  }
+  return ~c >>> 0;
+}
+
 // Zip for the self-test: stored only (no compression), which tar can unpack; file names flagged as UTF-8
 function storeZip(files) {
   const locals = [], centrals = [];
   let off = 0;
   for (const [name, data] of files) {
-    const n = Buffer.from(name), crc = zlib.crc32(data), lh = Buffer.alloc(30), ch = Buffer.alloc(46);
+    const n = Buffer.from(name), crc = crc32(data), lh = Buffer.alloc(30), ch = Buffer.alloc(46);
     lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(0x0800, 6); lh.writeUInt16LE(0x21, 12);
     lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(data.length, 18); lh.writeUInt32LE(data.length, 22); lh.writeUInt16LE(n.length, 26);
     ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(20, 4); ch.writeUInt16LE(20, 6); ch.writeUInt16LE(0x0800, 8); ch.writeUInt16LE(0x21, 14);
@@ -684,7 +693,7 @@ export async function selftest() {
     await Promise.all([p.ready(), q.ready()]);
     const left = (await fsp.readdir(path.join(ztmp, "y", "0.10.0"))).filter((f) => f.endsWith(".tmp") || f.endsWith(".part"));
     expect(p.state.current?.version === "0.10.0" && q.state.current?.version === "0.10.0" && left.length === 0, "兩個殼同時解");
-    zr.publish("0.10.1", { zipEntry: "別的.mjs" });
+    zr.publish("0.10.1", { zipEntry: "other.mjs" });   // ASCII: tar.exe on a UTF-8 code page cannot unpack a CJK name at all
     await rejects(z.refresh(), `沒有 ${zr.entry}`, "zip 裡沒有進入點");
     expect(z.state.current.version === "0.10.0", "解不出進入點的版本不換上");
     // An old shell (0.9.3, which looks at the windows-x64 exe) meeting a new latest.json: with a placeholder entry and min_shell 0.10.0 -> accepts it, does not download, and asks for a reinstall

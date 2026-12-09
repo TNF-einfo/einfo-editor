@@ -1,6 +1,7 @@
 name: ci
 
-# Six pure-logic selfchecks plus a dry-run of the submission template, with no network and no CMS touched.
+# Six pure-logic selfchecks, a dry-run of the submission template and the shell's selfcheck, with no network to the CMS
+# or einfo-dist and no CMS touched.
 # Purpose: turn "a regression blows up by itself" from "remember to run it by hand" into "always run before merging".
 on:
   push:
@@ -22,18 +23,46 @@ jobs:
       - run: pip install -r requirements.txt
       - name: server.py selfcheck (Draft.js conversion)
         run: python server.py selfcheck
-      - name: submit_docx.py selfcheck (golden tests for the template fixture and Google Doc tab parsing)
-        run: python submit_docx.py --selfcheck
+      - name: einfo_submit.py selfcheck (golden tests for the template fixture and Google Doc tab parsing)
+        run: python einfo_submit.py --selfcheck
+      - name: submit_docx.py, the entry the shells run on Windows (runs einfo_submit.py; an import gets the same module)
+        run: |
+          entry=$(python submit_docx.py --version)
+          direct=$(python einfo_submit.py --version)
+          test -n "$entry"
+          test "$entry" = "$direct"
+          python -c "import submit_docx, einfo_submit; assert submit_docx is einfo_submit"
       - name: before_after.py selfcheck (template use, URL validation, escaping)
         run: python before_after.py --selfcheck
       - name: cc_images.py selftest (image search shaping and government-page string checks)
         run: python cc_images.py --selftest
       - name: Template dry-run (the offline path needs no credentials)
-        run: python submit_docx.py templates/交稿模板.docx --dry-run
+        run: python einfo_submit.py templates/交稿模板.docx --dry-run
       - name: release.py selftest (signing, allowlist, preflight and secret-scan decisions)
         run: python freeze/release.py --selftest
       - name: build_win_py.py selftest (lock-file parsing and wheel picking for the Windows zip)
         run: python freeze/build_win_py.py --selftest
+
+  shell-selfcheck:
+    # The shell supports only Windows and macOS (the manifest's platforms), and its update test fetches a fake binary for the
+    # platform it runs on, so Linux cannot run it; Windows is the cheaper of the two runners
+    runs-on: windows-latest
+    timeout-minutes: 15                  # it takes about a minute; a hang would otherwise hold the runner for six hours
+    strategy:
+      fail-fast: false
+      matrix:
+        # 18 is the oldest Node the bundle's manifest accepts (compatibility.runtimes.node); 22 is a current LTS
+        node-version: ["18", "22"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Install the shell's packages (mcpb/package.json; its lock file is not tracked)
+        working-directory: mcpb          # npm on Windows ignores --prefix for a bare install and looks for the root package.json
+        run: npm install --no-audit --no-fund
+      - name: Shell selfcheck (auto-update and signatures, Google sign-in, tool routing, CMS site; local fakes only)
+        run: node mcpb/server/index.js selfcheck
 
   commit-messages:
     if: github.event_name == 'pull_request'
