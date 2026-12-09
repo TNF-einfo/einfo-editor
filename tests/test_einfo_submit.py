@@ -20,6 +20,7 @@ from einfo_submit import (  # noqa: F401
     W,
     _attached_fields,
     _dupe_lines,
+    check_duplicates,
     _heading_levels,
     _orphan_captions,
     _pair_images,
@@ -279,6 +280,16 @@ def _selfcheck():
     assert "尚未算完" in lines[1] and "查無相似圖" in lines[2], lines
     assert lines[3].endswith("--dupes 2"), lines
     assert _dupe_lines([]) == []
+    calls = []
+    fake_gql = lambda q, v: calls.append(v) or {"photos": [
+        {"id": "1", "name": "a", "phash": "", "imageVectorStatus": "", "possibleDuplicates": []},
+        {"id": "2", "name": "b", "phash": "h", "imageVectorStatus": "success", "possibleDuplicates": []},
+        {"id": "3", "name": "c", "phash": "h", "imageVectorStatus": "success", "possibleDuplicates": [{"id": "9"}, {"id": "8"}]},
+        {"id": "4", "name": "d", "phash": "", "imageVectorStatus": "error", "possibleDuplicates": []}]}
+    notes = [r["note"] for r in check_duplicates(fake_gql, [1, 2, 3, 4])]
+    assert calls == [{"w": {"id": {"in": ["1", "2", "3", "4"]}}}] and check_duplicates(fake_gql, []) == [], calls
+    assert "還在算" in notes[0] and notes[1] == "站方比對過，沒有相似圖" and "2 張疑似重複（Photo 9、8）" in notes[2], notes
+    assert "狀態是 error" in notes[3] and "還在算" not in notes[3], notes
     # An image that failed to upload: the caption stays in the placeholder text and does not vanish from the draft; the caption item does not become a separate paragraph
     ph = build_content([("p", "【圖片】a"), ("p", "【圖說】甲。攝影：乙"), ("p", "正文")], {})["blocks"]
     assert [b["text"] for b in ph] == ["[圖片待處理] 【圖片】a｜圖說：甲。攝影：乙", "正文"], ph
@@ -330,6 +341,7 @@ def _selfcheck():
         assert image_type(bad) is None, bad
     _selfcheck_resume()
     _selfcheck_parallel()
+    _selfcheck_same_photo()
     print("ok")
 
 
@@ -342,7 +354,7 @@ def _selfcheck_parallel():
     import types
     import cms
     import httpx
-    saved, env = (M._upload_photo, M._find_photo), os.environ.get("EINFO_UPLOAD_WORKERS")
+    saved, env = (M._upload_photo, M._find_photo, M._same_photo), os.environ.get("EINFO_UPLOAD_WORKERS")
     site, calls, heads = {}, [], []
     lock = threading.Lock()
     H = {"Cookie": "fake"}
@@ -417,7 +429,7 @@ def _selfcheck_parallel():
             return ("ok", fn(parsed))
         except BaseException as e:
             return (type(e).__name__, str(e))
-    M._upload_photo, M._find_photo = upload, (lambda gql, name: site.get(name))
+    M._upload_photo, M._find_photo, M._same_photo = upload, (lambda gql, name: site.get(name)), (lambda gql, z, media, ph: (None, None))
     try:
         for bad in ("", "0", "-2", "abc", "2.5"):
             os.environ["EINFO_UPLOAD_WORKERS"] = bad
@@ -542,7 +554,7 @@ def _selfcheck_parallel():
         finally:
             httpx.post, cms.auth_headers = old_post, old_auth
     finally:
-        M._upload_photo, M._find_photo = saved
+        M._upload_photo, M._find_photo, M._same_photo = saved
         if env is None:
             os.environ.pop("EINFO_UPLOAD_WORKERS", None)
         else:
@@ -552,7 +564,7 @@ def _selfcheck_parallel():
 def _selfcheck_resume():
     """Upload disconnects: look up the name first and re-upload once; a failure after some uploads must say that calling again resumes; a failure before any upload gives the original error."""
     import httpx
-    saved = M._upload_photo, M._find_photo
+    saved = M._upload_photo, M._find_photo, M._same_photo
     # This checks the resume message, so it runs one image at a time: with three at once, how many land before the failure
     # depends on timing. Parallel behaviour has its own test (_selfcheck_parallel)
     env = os.environ.get("EINFO_UPLOAD_WORKERS")
@@ -569,7 +581,7 @@ def _selfcheck_resume():
         site[name] = {"id": "N-" + name}
         return site[name], None
 
-    M._upload_photo, M._find_photo = upload, (lambda gql, name: site.get(name))
+    M._upload_photo, M._find_photo, M._same_photo = upload, (lambda gql, name: site.get(name)), (lambda gql, z, media, ph: (None, None))
     try:
         fail, lands = {"a": 1}, {"a"}
         assert _upload_retry(None, None, "m", "a", "") == ({"id": "S-a"}, None) and calls == ["a"], calls
@@ -594,8 +606,153 @@ def _selfcheck_resume():
         except httpx.ReadError:
             pass
     finally:
-        M._upload_photo, M._find_photo = saved
+        M._upload_photo, M._find_photo, M._same_photo = saved
         if env is None:
             os.environ.pop("EINFO_UPLOAD_WORKERS", None)
         else:
             os.environ["EINFO_UPLOAD_WORKERS"] = env
+
+
+def _selfcheck_same_photo():
+    """spec 024: the site's pHash (these golden values are what numpy's DCT gives too), and using a Photo with the same pHash
+    instead of uploading."""
+    import io
+    import cms
+    from PIL import Image
+
+    def png(im, **kw):
+        b = io.BytesIO()
+        im.save(b, "PNG", **kw)
+        return b.getvalue()
+    a = Image.effect_mandelbrot((900, 600), (-0.9, -0.4, -0.3, 0.0), 80).convert("RGB")
+    b = Image.effect_mandelbrot((900, 600), (-1.5, -0.2, -0.9, 0.4), 100).convert("RGB")
+    ex = Image.Exif()
+    ex[0x0112] = 6                                   # stored on its side, shown upright
+    files = {"a": png(a), "b": png(b), "flat": png(Image.new("RGB", (640, 480), (200, 30, 30))), "x": b"x"}
+
+    class Z:
+        def read(self, media):
+            return files[media]
+    z = Z()
+    assert M.phash(files["a"]) == "e3e70e00f8fe9f00" and M.phash(files["b"]) == "cc669d8c44b978bc", M.phash(files["a"])
+    assert M.phash(png(a.rotate(90, expand=True), exif=ex.tobytes())) == M.phash(files["a"])
+    assert M.phash(files["flat"]) is None and M.phash(png(Image.linear_gradient("L").resize((800, 600)))) is None   # rounding decides
+    # shrink keeps its last results: the lookup shrinks a big file first, and the upload must not pay for it again
+    import random
+    big = png(Image.frombytes("RGB", (1000, 1000), random.Random(1).randbytes(3_000_000)))     # noise: PNG cannot compress it
+    assert len(big) > M.MAX_BYTES, len(big)
+    first = M.shrink(big)
+    assert M.shrink(big) is first and len(first[0]) <= M.MAX_BYTES and first[1] in (".jpg", ".png"), (len(first[0]), first[1])
+    assert M.shrink(big, M.MAX_BYTES // 2) is not first and len(M.shrink(big, M.MAX_BYTES // 2)[0]) <= M.MAX_BYTES // 2   # the limit is in the key
+    # _same_photo against a fake site: Photos by pHash, each with the file it keeps (size and address under the alias stored)
+    import httpx
+    asked, fetched = [], []
+    A = files["a"]
+    other = A[:-1] + bytes([A[-1] ^ 1])               # the same length, another file (a re-graded copy, say)
+    kept = {"https://store/3": other, "https://store/5": A}
+    # As on the test site: imageFile.url is a path on the site's host, resized.original the full address of the same file
+    row = lambda i, size: {"id": str(i), "name": "舊名", "resized": {"w800": "https://img/%d" % i, "original": "https://store/%d" % i},
+                           "stored": {"filesize": size, "url": "/images/%d.jpg" % i}}
+
+    def site(rows=(), err=None):
+        def gql(q, v):
+            asked.append(v)
+            if err:
+                raise err
+            assert "phash:{equals:$h, mode:insensitive}" in q and "orderBy:{id:asc}" in q and "stored: imageFile{ filesize url }" in q, q
+            return {"photos": list(rows)}
+        return gql
+
+    class R:
+        def __init__(self, url):
+            self.status_code, self.content = (200, kept[url]) if url in kept else (404, b"")
+
+    def get(url, **kw):
+        assert kw == {"headers": {"User-Agent": cms.UA}, "timeout": 60, "follow_redirects": True}, kw
+        fetched.append(url)
+        if url == "https://store/2":
+            raise httpx.ConnectTimeout("x")
+        return R(url)
+    saved_get, saved_shrink = httpx.get, M.shrink
+    httpx.get = get
+    try:
+        ph = {"off": None}
+        p, note = M._same_photo(site([row(7, len(A) + 1), row(5, len(A)), row(3, len(A))]), z, "a", ph)
+        assert p["id"] == "5" and "Photo 5「舊名」跟這張是同一個檔案" in note and "https://img/5" in note, (p, note)
+        assert fetched == ["https://store/3", "https://store/5"] and asked == [{"h": "e3e70e00f8fe9f00"}], (fetched, asked)  # oldest first; 7 differs in size
+        assert M._same_photo(site([row(8, 9), row(3, len(A))]), z, "a", ph) == (None, M.SAME_LIKE % ("3", "https://img/3"))  # names the oldest
+        # A download that fails or finds nothing only skips that candidate
+        fetched.clear()
+        assert M._same_photo(site([row(2, len(A)), row(4, len(A)), row(5, len(A))]), z, "a", ph)[0]["id"] == "5"
+        assert fetched == ["https://store/2", "https://store/4", "https://store/5"], fetched
+        assert M._same_photo(site(), z, "flat", ph) == (None, None) and M._same_photo(site(), z, "x", ph) == (None, None)
+        assert len(asked) == 3 and M._same_photo(site(), z, "a", ph) == (None, None)        # not looked up / nothing found
+        # Without resized.original the file is read at imageFile.url only when that is a full address, never at a bare path
+        fetched.clear()
+        bare = dict(row(5, len(A)), resized={"w800": "https://img/5"})
+        assert M._same_photo(site([bare]), z, "a", ph) == (None, M.SAME_LIKE % ("5", "https://img/5")) and fetched == []
+        bare["stored"] = {"filesize": len(A), "url": "https://store/5"}
+        assert M._same_photo(site([bare]), z, "a", ph)[0]["id"] == "5" and fetched == ["https://store/5"], fetched
+        no800 = dict(row(9, 1), resized={"original": "https://store/9"})            # the link falls back to the full file address
+        assert M._same_photo(site([no800]), z, "a", ph) == (None, M.SAME_LIKE % ("9", "https://store/9"))
+        # A file over the upload limit is hashed and compared as shrink sends it (the site hashes the file it keeps), so a
+        # photo this tool shrank before is found again
+        asked.clear()
+        M.shrink = lambda data, limit=M.MAX_BYTES: (files["b"], ".png")
+        kept["https://store/6"] = files["b"]
+        assert M._same_photo(site([row(6, len(files["b"]))]), z, "a", ph)[0]["id"] == "6"
+        assert asked == [{"h": "cc669d8c44b978bc"}], asked            # the hash of what shrink returned, not of the file read
+        M.shrink = saved_shrink
+        # Errors: a transient one skips this image only; a refused pHash query turns the lookup off; a lost login goes up
+        assert M._same_photo(site(err=RuntimeError("Internal server error")), z, "a", ph) == (None, None) and ph["off"] is None
+        assert M._same_photo(site(err=RuntimeError("Field phash is not filterable")), z, "a", ph) == (None, None)
+        assert ph["off"] == M.PHASH_OFF % "Field phash is not filterable", ph
+        try:
+            M._same_photo(site(err=cms.LoginExpired("x")), z, "a", {"off": None})
+            raise AssertionError("登入過期要往上丟")
+        except cms.LoginExpired:
+            pass
+        # resolve_photos, one image at a time: the same file is used instead of uploading (its caption still needs a credit);
+        # a pHash match with another file uploads with a note; after a refused query nothing more is asked; a lost login stops it
+        saved = M._upload_photo, M._find_photo
+        env = os.environ.get("EINFO_UPLOAD_WORKERS")
+        os.environ["EINFO_UPLOAD_WORKERS"] = "1"
+        uploads = []
+        M._find_photo = lambda gql, name: None
+        M._upload_photo = lambda z, media, name, desc, headers=None: uploads.append(name) or ({"id": "N-" + name}, None)
+        try:
+            parsed = {"pairs": [{"idx": 1, "name": "甲", "caption": "樹冠", "media": "a"},
+                                {"idx": 2, "name": "乙", "caption": "攝影：x", "media": "b"},
+                                {"idx": 3, "name": "丙", "caption": "攝影：x", "media": "b"}], "body_media": ["a", "b", "b"], "zip": z}
+            by = {"e3e70e00f8fe9f00": [row(5, len(A))], "cc669d8c44b978bc": [row(4, 1)]}
+            photos, actions, warnings = M.resolve_photos(parsed, lambda q, v: {"photos": by.get(v["h"], [])})
+            assert uploads == ["乙", "丙"] and photos[1] == (row(5, len(A)), "樹冠"), (uploads, photos)
+            assert [x["action"] for x in actions] == ["既有（站上同一張）", "新上傳", "新上傳"] and "Photo 5" in actions[0]["same"], actions
+            assert actions[1]["same"] == M.SAME_LIKE % ("4", "https://img/4"), actions
+            assert warnings == ["圖說沒寫出處，記得到後台補：甲"], warnings          # reused, not uploaded: no 已照傳
+            uploads.clear()
+            refused = []
+
+            def refuse(q, v):
+                refused.append(v)
+                raise RuntimeError("Field phash is not filterable")
+            photos, actions, warnings = M.resolve_photos(parsed, refuse)
+            assert uploads == ["甲", "乙", "丙"] and len(refused) == 1 and warnings[-1].startswith("站方的 pHash 不能拿來查"), (refused, warnings)
+            assert all(x["action"] == "新上傳" and "same" not in x for x in actions), actions
+            uploads.clear()
+
+            def lost(q, v):
+                raise cms.LoginExpired(cms.LOGIN_EXPIRED)
+            try:
+                M.resolve_photos(parsed, lost)
+                raise AssertionError("登入過期要停下來")
+            except cms.LoginExpired:
+                assert uploads == [], uploads
+        finally:
+            M._upload_photo, M._find_photo = saved
+            if env is None:
+                os.environ.pop("EINFO_UPLOAD_WORKERS", None)
+            else:
+                os.environ["EINFO_UPLOAD_WORKERS"] = env
+    finally:
+        httpx.get, M.shrink = saved_get, saved_shrink

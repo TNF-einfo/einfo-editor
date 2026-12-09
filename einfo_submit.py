@@ -23,6 +23,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 import zipfile
 from collections import Counter
@@ -31,7 +32,7 @@ from xml.etree import ElementTree as ET
 import style_check
 
 # The submit binary's version: this is what latest.json on einfo-dist states, and the shell compares against it. The shell's version is the manifest's version; the two are separate
-VERSION = "0.14.0"
+VERSION = "0.15.0"
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
@@ -555,14 +556,105 @@ def _find_photo(gql, name):
     return rows[0] if rows else None
 
 
+def phash(data):
+    """The site's pHash of an image file, 16 hex digits (spec 024): upright by EXIF, grey, 32x32 BILINEAR, the 2-D DCT-II
+    unscaled, its top-left 8x8 against their median (mean of the 32nd and 33rd), row by row. It matched the site's stored
+    value on all six photos tried. A pHash match only finds candidates: grey low frequencies are shared by a colour photo
+    and its black-and-white version, or by a chart and its corrected year (_same_photo then compares the files).
+    None when a coefficient sits at the median (flat or mirror-symmetric pictures): rounding decides such a bit, and
+    rounding differs between implementations (they agree to about 1e-12), so the hash cannot be matched."""
+    from io import BytesIO
+    from PIL import Image, ImageOps
+    with Image.open(BytesIO(data)) as im:
+        px = ImageOps.exif_transpose(im).convert("L").resize((32, 32), Image.BILINEAR).tobytes()
+    cos = [[math.cos(math.pi * (2 * n + 1) * k / 64) for n in range(32)] for k in range(8)]
+    rows = [[sum(cos[k][x] * px[y * 32 + x] for x in range(32)) for k in range(8)] for y in range(32)]
+    d = [sum(cos[k][y] * rows[y][j] for y in range(32)) for k in range(8) for j in range(8)]
+    mid = sorted(d)
+    ref = (mid[31] + mid[32]) / 2
+    if any(abs(v - ref) <= 1e-9 * (abs(mid[0]) + abs(mid[-1])) for v in d):
+        return None
+    return "%016x" % int("".join("1" if v > ref else "0" for v in d), 2)
+
+
+SAME_SEL = PHOTO_SEL + " stored: imageFile{ filesize url }"    # an alias, so the draft's image entity never carries them
+SAME_USED = ("站上 Photo %s「%s」跟這張是同一個檔案，直接引用、沒有重傳；文章裡的圖說照文件，後台這張照片的名稱與說明"
+             "是舊的、工具不改，可點開核對：%s")
+SAME_LIKE = ("站上 Photo %s 的 pHash 跟這張相同，但不是同一個檔案（可能是同一張照片的另一個版本，也可能是很像的另一張），"
+             "照傳這張；要改用站上那張，請到後台核對後換：%s")
+PHASH_OFF = "站方的 pHash 不能拿來查（%s），這次沒找站上相同的照片，照常上傳"
+
+
+def _same_photo(gql, z, media, ph):
+    """spec 024: an existing Photo holding this very file. The site's pHash finds candidates; one is used only when the
+    file it keeps has the bytes this upload would send (after shrink, which is deterministic), the oldest first, so a
+    re-graded photo or a corrected chart is never taken for its older version. Returns (photo or None, note or None).
+    The site hashes the file it keeps, so the hash is taken of the shrunk bytes (a big file can differ by a bit or two
+    after shrink), and the upload then finds them in shrink's memory. The file is read at resized.original: imageFile.url
+    is a path on the site's own host (seen on the test site, 12-09).
+    A query the site refuses for pHash sets ph["off"]; another error skips only this image; a lost login goes up."""
+    import cms
+    import httpx
+    try:
+        up = shrink(z.read(media))[0]      # the bytes an upload sends, and the site keeps
+        h = phash(up)
+    except Exception:                      # not an image Pillow reads: the upload says so
+        return None, None
+    if h is None:                          # a hash that rounding decides: never looked up
+        return None, None
+    try:
+        rows = gql("query($h: String!){ photos(where:{phash:{equals:$h, mode:insensitive}}, orderBy:{id:asc}, take:20){ "
+                   + SAME_SEL + " } }", {"h": h})["photos"]
+    except cms.LoginExpired:
+        raise
+    except RuntimeError as e:
+        if re.search(r"phash|PhotoWhereInput|QueryMode", str(e), re.I):
+            ph["off"] = PHASH_OFF % str(e)[:120]
+        return None, None
+    if not rows:
+        return None, None
+    look = lambda p: (p.get("resized") or {}).get("w800") or (p.get("resized") or {}).get("original") or ""
+    rows = sorted(rows, key=lambda p: int(p["id"]) if str(p["id"]).isdigit() else float("inf"))     # the oldest first
+    for p in rows:
+        s = p.get("stored") or {}
+        src = (p.get("resized") or {}).get("original") or s.get("url") or ""
+        if not (re.match(r"https?://", src) and s.get("filesize") == len(up)):    # another size cannot be the same bytes
+            continue
+        try:
+            r = httpx.get(src, headers={"User-Agent": cms.UA}, timeout=60, follow_redirects=True)
+        except Exception:                  # only a saving is lost: this candidate is skipped and the image uploads
+            continue
+        if r.status_code == 200 and r.content == up:
+            return p, SAME_USED % (p["id"], p.get("name") or "", look(p))
+    return None, SAME_LIKE % (rows[0]["id"], look(rows[0]))
+
+
+_SHRUNK = {}            # (sha1, limit) -> result for the last few files shrunk: spec 024 shrinks a file before its upload does
+_SHRUNK_LOCK = threading.Lock()         # uploads run in several threads
+
+
 def shrink(data, limit=MAX_BYTES):
     """Compress an image over limit, staying as close to limit as possible to keep quality.
     For JPEG, first find the highest quality that fits at the original size (binary search over 70-95); only if it still does not fit at quality 70 is it
     scaled down proportionally, searching quality again at each step.
     A transparent PNG stays PNG (scaled only, never converted) and gets the largest size that fits. The scale is first estimated from file size being roughly proportional to pixel count, then reduced by a tenth each step.
-    Returns (bytes, new extension); if not over the limit, returns the data unchanged with extension None."""
+    Returns (bytes, new extension); if not over the limit, returns the data unchanged with extension None.
+    The result depends only on the bytes, so the last few are kept: a second call for the same file costs a hash."""
     if len(data) <= limit:
         return data, None
+    key = (hashlib.sha1(data).digest(), limit)
+    with _SHRUNK_LOCK:
+        hit = _SHRUNK.get(key)
+    if hit is None:
+        hit = _shrink(data, limit)         # outside the lock: two threads may both compute it, never wait on each other
+        with _SHRUNK_LOCK:
+            _SHRUNK[key] = hit
+            while len(_SHRUNK) > 4:        # dicts keep insertion order: drop the oldest
+                del _SHRUNK[next(iter(_SHRUNK))]
+    return hit
+
+
+def _shrink(data, limit):
     from io import BytesIO
     from PIL import Image, ImageOps
     img = ImageOps.exif_transpose(Image.open(BytesIO(data)))    # re-encoding drops EXIF, so rotate upright first, or portrait shots end up lying on their side
@@ -712,6 +804,7 @@ def resolve_photos(parsed, gql, headers=None):
     workers = upload_workers()
     lock, stop, uploaded = threading.Lock(), threading.Event(), [0]
     zlock = threading.Lock()
+    ph = {"off": None}                     # spec 024: why the site cannot be asked by pHash, once it said so
 
     class _Zip:                            # one ZipFile object is not safe to read from several threads at once
         def read(self, media):
@@ -726,7 +819,10 @@ def resolve_photos(parsed, gql, headers=None):
             pair = pairs[k]
             try:
                 photo = _find_photo(gql, pair["name"])
-                action, note = "既有", None
+                action, note, same = "既有", None, None
+                if photo is None and pair["media"] is not None and not stop.is_set() and not ph["off"]:
+                    photo, same = _same_photo(gql, _Zip(), pair["media"], ph)      # spec 024, before any upload
+                    action = "既有（站上同一張）"
                 if photo is None and pair["media"] is not None and not stop.is_set():
                     photo, note = _upload_retry(gql, _Zip(), pair["media"], pair["name"], pair["caption"], headers, stop)
                     with lock:
@@ -742,7 +838,7 @@ def resolve_photos(parsed, gql, headers=None):
             except BaseException:          # an interrupt: stop the others at once, then let it go up
                 stop.set()
                 raise
-            out[k] = (photo, action, note)
+            out[k] = (photo, action, note, same)
         with lock:
             done.update(out)
 
@@ -782,15 +878,17 @@ def resolve_photos(parsed, gql, headers=None):
         raise (cms.LoginExpired if login else RuntimeError)(
             "上稿到第 %d／%d 張圖時失敗" % (k + 1, total) + _resume_hint(e, uploaded[0])) from e
     for k, pair in enumerate(pairs):
-        photo, action, note = done[k]
+        photo, action, note, same = done[k]
         if photo is None:
             actions.append({"name": pair["name"], "action": "留佔位（無法配對圖檔）"})
             continue
-        if action == "新上傳" and not any(c in pair["caption"] for c in CREDIT):   # still uploaded; only a reminder
-            warnings.append("圖說沒寫出處，已照傳，記得到後台補：" + pair["name"])
+        if action in ("新上傳", "既有（站上同一張）") and not any(c in pair["caption"] for c in CREDIT):   # only a reminder; the caption is this document's
+            warnings.append("圖說沒寫出處，%s記得到後台補：%s" % ("已照傳，" if action == "新上傳" else "", pair["name"]))
         photos[pair["idx"]] = (photo, pair["caption"])
         actions.append({"name": pair["name"], "photo_id": photo["id"], "action": action,
-                        **({"shrunk": note} if note else {})})
+                        **({"shrunk": note} if note else {}), **({"same": same} if same else {})})
+    if ph["off"]:
+        warnings.append(ph["off"])
     return photos, actions, warnings
 
 
@@ -803,10 +901,23 @@ def check_duplicates(gql, photo_ids):
         return []
     q = "query($w: PhotoWhereInput!){ photos(where:$w){ " + DUP_SEL + " } }"
     rows = gql(q, {"w": {"id": {"in": [str(i) for i in photo_ids]}}})["photos"]
-    return [{"photo_id": r["id"], "name": r["name"], "phash": r.get("phash"),
-             "status": r.get("imageVectorStatus"),
-             "duplicates": [d.get("id") for d in (r.get("possibleDuplicates") or [])]}
-            for r in rows]
+    out = [{"photo_id": r["id"], "name": r["name"], "phash": r.get("phash"),
+            "status": r.get("imageVectorStatus"),
+            "duplicates": [d.get("id") for d in (r.get("possibleDuplicates") or [])]}
+           for r in rows]
+    return [dict(r, note=_dupe_note(r)) for r in out]
+
+
+def _dupe_note(r):
+    """One row in words, for the report the host reads: right after upload the site has usually not computed yet, and the
+    raw fields are then empty."""
+    if r["duplicates"]:
+        return "站上有 %d 張疑似重複（Photo %s），請到後台確認要不要改用既有的圖" % (len(r["duplicates"]), "、".join(r["duplicates"]))
+    if r["status"] == "success":
+        return "站方比對過，沒有相似圖"
+    if r["status"]:
+        return "站方比對的狀態是 %s，這次沒有結果" % r["status"]
+    return "站方還在算（上傳後要幾分鐘），晚點說「查相似圖」再查一次"
 
 
 def _dupe_lines(rows):

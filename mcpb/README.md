@@ -8,28 +8,61 @@
 ## 用 ChatGPT（Codex）安裝
 
 使用者把這個檔案丟進 ChatGPT、請你安裝時，照下面三步做。這份 README 和 `manifest.json` 就是全部需要的資訊，不用讀其他程式檔，也不要去操作 Claude。
-要寫入權限時，一次申請整個 `%USERPROFILE%\.codex`（Mac 是 `~/.codex`）：安裝資料夾和 config.toml 都在裡面，分開申請要使用者按好幾次。
 
-1. 用 `tar -xf` 把 .mcpb 解開到 `%USERPROFILE%\.codex\einfo-editor`（Mac 是 `~/.codex/einfo-editor`）。這個資料夾已經存在就整個刪掉再解，config.toml 不用再改。
-2. 在 `~/.codex/config.toml` 加下面這段；已經有 `[mcp_servers.einfo_editor]` 就整段換掉。
-   `args` 換成解開後 `server/index.js` 的完整路徑，`env` 照 `manifest.json` 裡 `server.mcp_config.env` 原樣抄。
+ChatGPT 的沙箱寫不進 `%USERPROFILE%\.codex`（Mac 是 `~/.codex`），你自己解壓、改 config.toml 都會失敗，不要試。也不要建議使用者開「完整存取權」：那會讓 AI 不經詢問就能在這台電腦跑指令、改任何檔案，而上稿時 AI 會讀別人寫的稿子。安裝改由使用者自己跑一段指令：
 
-   ```toml
-   [mcp_servers.einfo_editor]
-   command = "node"
-   args = ['C:\Users\<使用者>\.codex\einfo-editor\server\index.js']
-   tool_timeout_sec = 300
-   startup_timeout_sec = 60
+1. 先確定這個 .mcpb 在使用者電腦上的完整路徑。你手上的可能只是上傳的副本，不知道就請使用者在檔案上按右鍵選「複製路徑」
+   （Mac：按住 Option 再按右鍵，選「拷貝為路徑名稱」）貼給你。Windows 複製來的路徑前後有雙引號，填的時候拿掉。
+2. 把下面對應系統的整段指令給使用者，把「這裡換成 .mcpb 的完整路徑」換成那個路徑、兩邊的單引號留著
+   （路徑本身有單引號：Windows 寫成兩個 `''`，Mac 寫成 `'\''`），請他整段貼到自己開的 PowerShell（Mac 是「終端機」）按 Enter。
+   指令會把檔案解開到 `.codex` 底下的 `einfo-editor`（已經有就整個換掉），並在 config.toml 加入或換掉 `[mcp_servers.einfo_editor]`
+   這兩段，其他設定不動；找不到或解不開 .mcpb 就停下來，原本的安裝與設定都不動。
 
-   [mcp_servers.einfo_editor.env]
-   EINFO_CMS_ENABLED = "true"
+   Windows（PowerShell）：
+
+   ```powershell
+   & {
+   $mcpb = '這裡換成 .mcpb 的完整路徑'; $node = 'node'
+   if (-not (Test-Path -LiteralPath $mcpb -PathType Leaf)) { throw "找不到 .mcpb：$mcpb" }
+   $dir = "$env:USERPROFILE\.codex\einfo-editor"; $cfg = "$env:USERPROFILE\.codex\config.toml"; $new = "$dir.new"
+   Remove-Item $new -Recurse -Force -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force $new | Out-Null
+   & "$env:SystemRoot\System32\tar.exe" -xf $mcpb -C $new; if ($LASTEXITCODE) { Remove-Item $new -Recurse -Force; throw "解不開 .mcpb：$mcpb" }
+   if (Test-Path $dir) { Remove-Item $dir -Recurse -Force -ErrorAction Stop }; Move-Item $new $dir -ErrorAction Stop
+   $old = if (Test-Path $cfg) { [IO.File]::ReadAllLines($cfg) } else { @() }; $skip = $false
+   $keep = foreach ($l in $old) { if ($l -match '^\s*\[') { $skip = $l -match '^\s*\[\s*mcp_servers\.einfo_editor(\.env)?\s*\]' }; if (-not $skip) { $l } }
+   $block = '[mcp_servers.einfo_editor]', "command = '$node'", "args = ['$dir\server\index.js']", 'tool_timeout_sec = 300', 'startup_timeout_sec = 60', '', '[mcp_servers.einfo_editor.env]', 'EINFO_CMS_ENABLED = "true"'
+   [IO.File]::WriteAllText($cfg, ((@($keep) + '' + $block) -join "`n") + "`n")
+   }
    ```
 
-   - `command` 只寫 `node`，不要寫 node.exe 的完整路徑：ChatGPT 內附的 node 路徑帶版本號，ChatGPT 一更新就找不到。
-   - `tool_timeout_sec` 要 300：圖多的稿子上傳要一、兩分鐘。
-   - `startup_timeout_sec` 要 60：第一次啟動要先下載上稿程式，Codex 預設只等 10 秒。
-3. 跟使用者說：重開 ChatGPT，之後說「登入環資後台」就能開始用。
-   重開後工具沒出現，在命令列跑 `where node`（Mac 是 `which node`）：有路徑就把 `command` 換成那個完整路徑；找不到 node 就請使用者安裝 Node.js LTS，再換成它的完整路徑。
+   Mac（終端機）：
+
+   ```sh
+   ( set -e
+   MCPB='這裡換成 .mcpb 的完整路徑'; NODE='node'
+   DIR="$HOME/.codex/einfo-editor"; CFG="$HOME/.codex/config.toml"
+   [ -f "$MCPB" ] || { echo "找不到 .mcpb：$MCPB"; exit 1; }
+   rm -rf "$DIR.new"; mkdir -p "$DIR.new"; /usr/bin/tar -xf "$MCPB" -C "$DIR.new" || { rm -rf "$DIR.new"; echo "解不開 .mcpb：$MCPB"; exit 1; }
+   rm -rf "$DIR"; mv "$DIR.new" "$DIR"; touch "$CFG"
+   awk '{ l = $0; sub(/\r$/, "", l) } l ~ /^[ \t]*\[/ { skip = (l ~ /^[ \t]*\[[ \t]*mcp_servers\.einfo_editor(\.env)?[ \t]*\]/) } !skip' "$CFG" > "$CFG.tmp"; mv "$CFG.tmp" "$CFG"
+   printf "\n[mcp_servers.einfo_editor]\ncommand = '%s'\nargs = ['%s/server/index.js']\ntool_timeout_sec = 300\nstartup_timeout_sec = 60\n\n[mcp_servers.einfo_editor.env]\nEINFO_CMS_ENABLED = \"true\"\n" "$NODE" "$DIR" >> "$CFG" )
+   ```
+
+   這兩段的寫法有原因，不要改：
+   - `node` 預設只寫 `node`，不寫完整路徑：ChatGPT 內附的 node 路徑帶版本號，ChatGPT 一更新就找不到。
+   - `tool_timeout_sec` 要 300：圖多的稿子上傳要一、兩分鐘。`startup_timeout_sec` 要 60：第一次啟動要先下載上稿程式，Codex 預設只等 10 秒。
+   - `env` 是 `manifest.json` 裡 `server.mcp_config.env` 的內容。
+   - 路徑與設定值都放單引號：TOML 的單引號字串不處理反斜線，PowerShell 與 sh 的單引號也不會展開 `$` 與反引號。
+   - Windows 用 .NET 讀寫 config.toml：Windows PowerShell 5.1 的 `Get-Content` 會用系統字碼頁讀沒有 BOM 的 UTF-8 檔，
+     `Set-Content -Encoding utf8` 會加 BOM，兩種都會弄壞檔案裡的中文（例如中文使用者名稱的專案路徑）。
+   - 指明系統內建的 tar（Windows 的 `System32\tar.exe`、Mac 的 `/usr/bin/tar`）：PATH 上的 `tar` 可能是 Git 或 Homebrew 附的，解不開 zip。
+   - Windows 整段包在 `& { }` 裡：逐行貼上時，錯誤也能讓後面幾行不再執行。
+   - 先解到 `einfo-editor.new`，解開了才換掉舊的：路徑填錯或檔案壞掉時，原本能用的安裝不會先被刪掉。
+     舊的 `einfo-editor` 刪不掉（裡面有檔案被占用）也會停下來，這時請使用者關掉 ChatGPT 再整段跑一次。
+3. 跑完請使用者重開 ChatGPT，之後說「登入環資後台」就能開始用。
+   重開後工具沒出現：請使用者在 PowerShell 跑 `where.exe node`（PowerShell 裡的 `where` 是別的指令；Mac 是 `which node`）把結果貼給你。
+   有路徑：把同一段指令開頭 `$node = 'node'`（Mac 是 `NODE='node'`）單引號裡的 `node` 換成那個路徑，請使用者整段再跑一次、重開 ChatGPT。
+   找不到 node：請使用者安裝 Node.js LTS，再重開 ChatGPT。
 
 ## 用 Claude 桌面版安裝
 

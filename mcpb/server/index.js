@@ -25,7 +25,7 @@ import { MSG, assetName, cacheRoot, createUpdater, distBase, platformKey, public
 import { DOC_SCOPES, GA4_PROPERTY, LOGIN_TOOL, createGdocAuth } from "../submit/gdoc_auth.mjs";
 
 // Both sites are hard-coded; the signed latest.json only picks a name (cms_site), never a URL.
-// The child environment is built per call in siteEnv (the binary defaults to production, so it always gets an explicit URL).
+// The child environment is built per call in siteEnv, and it always gets an explicit URL (binaries before 0.15.0 default to production).
 const DEV_GQL = "https://cms-dev.e-info.org.tw/api/graphql";
 const PROD_GQL = "https://cms.e-info.org.tw/api/graphql";
 const SITE_LABEL = { prod: "正式站", test: "測試站" };
@@ -421,7 +421,7 @@ if (process.argv[2] === "selfcheck") {
   if (process.env.EINFO_SUBMIT_BIN) {
     const bin = process.env.EINFO_SUBMIT_BIN;
     const own = await listTools(bin);
-    check(own.tools.map((t) => t.name).join() === "cms_login,list_posts,get_post,submit_gdoc,get_ga4_report,get_search_console_report"
+    check(own.tools.map((t) => t.name).join() === "cms_login,list_posts,get_post,submit_gdoc,check_similar_photos,get_ga4_report,get_search_console_report"
       && own.tools.filter((t) => t.needs_gdoc_token).map((t) => t.name).join() === "submit_gdoc,get_ga4_report,get_search_console_report"
       && own.tools.find((t) => t.name === "submit_gdoc").google_scopes.join() === DOC_SCOPES.join(),
       "binary 的工具清單（binary 是舊的？）");

@@ -18,7 +18,10 @@ from gdoc_originals import (  # noqa: F401
     NO_CLUE,
     NO_MATCH,
     NO_SCOPE,
+    NOT_LARGER,
+    SAME_PCT,
     SOURCE,
+    UNCHECKED,
     _date_terms,
     _quote,
     apart,
@@ -26,6 +29,7 @@ from gdoc_originals import (  # noqa: F401
     dhash,
     fits,
     name_defaults,
+    pct,
     pick,
     preview,
     swap,
@@ -59,6 +63,7 @@ def _selfcheck():
     near = (1 << NEAR) - 1                                           # each NEAR bits from the copy, 2 * NEAR from each other
     assert pick(0, [(one, near), (two, near << NEAR)]) == (None, "ambiguous")
     assert pick(0, [(one, 0), (two, (1 << 40) - 1)]) == (one, None)          # the other one is too far from the copy
+    assert SAME_PCT == 90 and pct(0) == 100 and pct(NEAR) >= SAME_PCT - 1 and pct(NEAR + 1) < SAME_PCT, (pct(NEAR), pct(NEAR + 1))
     ex = Image.Exif()
     ex[0x0112], ex[0x010F] = 6, "TestCam"                            # rotate 90 degrees; a camera make standing in for GPS
     data, ext = clean(jpeg(orig.rotate(90, expand=True), 95, ex.tobytes()))
@@ -113,7 +118,7 @@ def _selfcheck():
         assert headers == {"Authorization": "Bearer t"}, headers
         if url.startswith("t:"):
             seen["thumbs"].append(url[2:])
-            return R(content=thumbs[url[2:]])
+            return R(content=thumbs[url[2:]]) if url[2:] in thumbs else R(status=404)
         if url == FILES:                       # a search: one parent at most, always inside the root's drive
             q = params["q"]
             seen["q"].append(q)
@@ -182,21 +187,52 @@ def _selfcheck():
         # A link to a file outside the root is dropped, and the date folders hold nothing like the picture: the copy stays, and the report says so
         reset()
         q = parsed("b", sources={"kix.b": "https://lh3.google.com/u/0/d/%s=w2048" % OLNK})
-        assert swap(q, H, scopes, "ROOT") == [NO_MATCH % 1] and list(q["zip"]) == ["kix.b.jpg"]
+        lines = swap(q, H, scopes, "ROOT")
+        assert len(lines) == 1 and lines[0].startswith("「202612041203 巨木_2」在交稿區比對了 1 個") and "最像的 _MG_7.jpg" in lines[0], lines
+        assert "要 %d%% 以上" % SAME_PCT in lines[0] and SAME_PCT == 90 and list(q["zip"]) == ["kix.b.jpg"], lines
         assert not {OLNK, "oA", "oC"} & set(seen["full"] + seen["thumbs"]), seen
+        # The linked file is the same picture at the copy's own size (the doc already holds the original's full size): the report
+        # says so with both sizes, not that the other candidates (here _MG_7 in the date folder) failed to match
+        SAME = "SAME" + "x" * 20
+        nodes[SAME] = N("都市林.jpg", "AR", w=2048, h=1365)
+        thumbs[SAME] = small(other)
+        reset()
+        q = parsed("b", sources={"kix.b": "https://lh3.google.com/u/0/d/%s=w2048" % SAME})
+        assert swap(q, H, scopes, "ROOT") == [NOT_LARGER % ("202612041203 巨木_2", "都市林.jpg", 2048, 1365, 2048, 1365)], seen
+        assert not seen["full"] and SAME in seen["thumbs"], seen
+        # Past the thumbnail limit as well: that file is fetched outside the limit, so it neither pushes a candidate out nor
+        # leaves the limit in the report, every image having an answer
+        for i in range(70):
+            nodes["far%d" % i] = N("far%d.jpg" % i, "EV")
+            thumbs["far%d" % i] = small(third)
+        reset()
+        lines = swap(parsed("b", sources={"kix.b": "https://lh3.google.com/u/0/d/%s=w2048" % SAME}), H, scopes, "ROOT")
+        assert lines == [NOT_LARGER % ("202612041203 巨木_2", "都市林.jpg", 2048, 1365, 2048, 1365)], lines
+        assert len(seen["thumbs"]) == MAX_THUMBS + 1 and SAME in seen["thumbs"], len(seen["thumbs"])
+        for i in range(70):
+            del nodes["far%d" % i], thumbs["far%d" % i]
+        thumbs[SAME] = small(third)               # the same size but another picture: the search result is reported as before
+        reset()
+        assert "比對了 1 個" in swap(parsed("b", sources={"kix.b": "https://lh3.google.com/u/0/d/%s=w2048" % SAME}), H, scopes, "ROOT")[0]
+        del nodes[SAME], thumbs[SAME]
         # A link to a file the account cannot see (404) is not an error; the date folder still finds the picture
         reset()
         q = parsed("c", sources={"kix.c": "https://lh3.google.com/u/0/d/%s=w2048" % ("gone" + "x" * 20)})
         assert len(swap(q, H, scopes, "ROOT")) == 1 and seen["full"] == ["C"], seen
-        # More candidates than the thumbnail limit: the ones found by link and name come first, the report says it stopped
+        # More candidates than the thumbnail limit: the ones found by link and name come first. Every image found its original,
+        # so the limit is not reported; with C listed after the others it is not compared, and then the report says so
         for i in range(70):
             nodes["bulk%d" % i] = N("bulk%d.jpg" % i, "EV")
             thumbs["bulk%d" % i] = small(other)
         reset()
         p = parsed("a", "b", "c", sources={"kix.b": link})
         lines = swap(p, H, scopes, "ROOT")
-        assert len(lines) == 4 and lines[-1] == LIMIT and "20261203巨木 賴某攝_1.jpg" in lines[0], lines
+        assert len(lines) == 3 and LIMIT not in lines and "20261203巨木 賴某攝_1.jpg" in lines[0], lines
         assert len(seen["thumbs"]) == MAX_THUMBS and {"A", LNK, "C"} <= set(seen["thumbs"]), len(seen["thumbs"])
+        nodes["C"] = nodes.pop("C")
+        reset()
+        lines = swap(parsed("c"), H, scopes, "ROOT")
+        assert len(lines) == 2 and "比對了 %d 個" % MAX_THUMBS in lines[0] and lines[1] == LIMIT and "C" not in seen["thumbs"], lines
         for i in range(70):
             del nodes["bulk%d" % i]
         # The same picture stored twice under a matching name: the larger file wins, no ambiguity
@@ -218,6 +254,11 @@ def _selfcheck():
         lines = swap(nodate(["OFOL", "FOL"]), H, scopes, "ROOT")
         assert len(lines) == 2 and "改用交稿區原檔 IMG_1.jpg" in lines[0] and lines[1] == FOLDER_OUT and seen["full"] == ["F"], (lines, seen)
         assert "oF" not in seen["full"] + seen["thumbs"] and not any("OFOL" in x for x in seen["q"]), seen
+        # A candidate whose thumbnail cannot be had is not compared, and the report says that instead of a failed match
+        del thumbs["F"]
+        reset()
+        assert swap(nodate(["FOL"]), H, scopes, "ROOT") == [UNCHECKED % ("20261207分頁 8_1", 1)] and not seen["full"], seen
+        thumbs["F"] = small(third)
         # Nothing to search by (no link, no folder, no written name, no date): nothing is searched and the report says why and what to add
         reset()
         q = nodate([])
@@ -230,6 +271,13 @@ def _selfcheck():
         q = nodate([])
         q["pairs"][0]["name"] = "沒有這張圖"
         assert swap(q, H, scopes, "ROOT") == [NOT_FOUND % 1], seen
+        # The written name finds the same picture at the copy's size and nothing else is found: only that is said
+        nodes["SAMEN"] = N("海岸同尺寸.jpg", "AR", w=2048, h=1365)
+        thumbs["SAMEN"] = small(third)
+        reset()
+        q["pairs"][0]["name"] = "海岸同尺寸"
+        assert swap(q, H, scopes, "ROOT") == [NOT_LARGER % ("海岸同尺寸", "海岸同尺寸.jpg", 2048, 1365, 2048, 1365)], seen
+        del nodes["SAMEN"], thumbs["SAMEN"]
         for k in ("FOL", "SUBF", "F", "OFOL", "oF"):
             del nodes[k]
         # Past the time budget no lookup or download starts: the copies stay and the report says why
@@ -268,7 +316,11 @@ def _selfcheck():
     assert [p["name"] for p in dated["pairs"]] == ["20261203山椒魚 某某攝_1", "20261203山椒魚_2"], dated
     for tab, want in (("20260421鯨豚擱淺研究", "20261204鯨豚擱淺研究_1"), ("20260730-沃旭報告", "20261204沃旭報告_1"),
                       ("2026年回顧", "202612042026年回顧_1"), ("1103無人艇演示", "20261204無人艇演示_1"),
-                      ("1384 我們的島", "202612041384 我們的島_1")):  # a year or an episode number is part of the topic
+                      ("1384 我們的島", "202612041384 我們的島_1"),  # a year or an episode number is part of the topic
+                      ("261125大地藝術季", "20261204大地藝術季_1"), ("261325 專題", "20261204261325 專題_1"),
+                      ("2611251大地", "202612042611251大地_1"),    # six digits count only as a date (YYMMDD), and not inside a longer run
+                      ("12015 專題", "2026120412015 專題_1"), ("121325 專題", "20261204121325 專題_1"),
+                      ("202604211大地", "20261204202604211大地_1"), ("121125大地", "20261204大地_1")):
         one = {"tab_title": tab, "pairs": [{"name": "20261204%s_1" % tab, "media": "m", "caption": ""}]}
         name_defaults(one)
         assert one["pairs"][0]["name"] == want, (tab, one["pairs"][0]["name"])
