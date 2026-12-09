@@ -295,17 +295,17 @@ export function createGdocAuth({ store = defaultStore(), clientId = CLIENT_ID, c
       };
       if (u.pathname !== "/" || settled) return reply(404, "找不到", "這個網址不是這次授權用的。");
       if (!sameSecret(u.searchParams.get("state") ?? "", state)) {
-        return reply(400, "授權沒有完成", "這不是這次授權的回應。請回到 Claude 再叫一次授權（gdoc_login）。");
+        return reply(400, "授權沒有完成", "這不是這次授權的回應。請回到對話再叫一次授權（gdoc_login）。");
       }
       settled = true;
       try {
         const code = u.searchParams.get("code");
         if (u.searchParams.get("error") || !code) {
           st.lastError = GMSG.denied;
-          return reply(200, "沒有授權", "這次沒有按「允許」。要上稿請回到 Claude 再叫一次授權（gdoc_login）。");
+          return reply(200, "沒有授權", "這次沒有按「允許」。要上稿請回到對話再叫一次授權（gdoc_login）。");
         }
         const email = await exchange(code, verifier, redirect);
-        reply(200, "授權完成", `已用 ${escapeHtml(email || "你的 e-info 帳號")} 授權讀 Google 文件。可以關掉這個分頁，回到 Claude 繼續。`);
+        reply(200, "授權完成", `已用 ${escapeHtml(email || "你的 e-info 帳號")} 授權讀 Google 文件。可以關掉這個分頁，回到對話繼續。`);
       } catch (e) {
         st.lastError = e.user ? e.message : GMSG.exchangeFailed;
         reply(200, "授權沒有完成", escapeHtml(st.lastError));

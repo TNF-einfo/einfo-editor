@@ -12,6 +12,7 @@ within the threshold (burst shots) are not guessed. An original is turned uprigh
 GPS) before upload. Without the drive.readonly scope the copies stay, and the report says how to get the originals.
 """
 import io
+import math
 import os
 import re
 import time
@@ -49,7 +50,11 @@ DRY = "試跑不下載圖，也不找交稿區原圖，正式上稿時才找"
 HINT = "要用原圖，請在標題下面加一行「照片資料夾：」，貼上「1/報導」裡放這篇照片的資料夾連結"
 NO_CLUE = "%d 張圖沒有找原檔的線索（沒有「照片資料夾：」連結，圖沒寫檔名，分頁名稱也沒有日期），只能用文件裡的圖（長邊 2048 px）。" + HINT
 NOT_FOUND = "%d 張圖在交稿區找不到比文件裡大、長寬比相同的檔案，用的是文件裡的圖"
-NO_MATCH = "%d 張圖在交稿區有候選檔案，但沒有一張比對得上（可能裁切、調色過，或換了照片），用的是文件裡的圖"
+SAME_PCT = math.ceil((SIDE * SIDE - NEAR) * 100 / (SIDE * SIDE))    # the similarity that counts as the same picture (90)
+NO_MATCH = ("「%s」在交稿區比對了 %d 個大小、長寬比合適的檔案，沒有一張是同一張照片（最像的 %s 相似度 %d%%，"
+            "要 %d%% 以上才算同一張），用的是文件裡的圖")
+UNCHECKED = "「%s」在交稿區有 %d 個候選檔案，但一個都沒比對到（拿不到縮圖，或超過上限），用的是文件裡的圖"
+NOT_LARGER = "「%s」在交稿區的檔案 %s 是 %d×%d，沒有比文件裡的圖（%d×%d）大，用的是文件裡的圖"
 FOLDER_OUT = "「照片資料夾：」連到的資料夾不在「1/報導」底下，或這個帳號看不到，沒有去那裡找"
 
 
@@ -69,18 +74,29 @@ def apart(a, b):
     return bin(a ^ b).count("1")
 
 
+def pct(d):
+    """A hash distance as a similarity in percent, rounded down (a candidate just past NEAR reads below SAME_PCT)."""
+    return (SIDE * SIDE - d) * 100 // (SIDE * SIDE)
+
+
 def size(f):
     m = f.get("imageMediaMetadata") or {}
     return m.get("width") or 0, m.get("height") or 0
 
 
-def fits(w, h, f):
-    """Could f be the original of a w x h copy: more pixels and the same shape (either way round; the hash settles rotation)."""
+def shape(w, h, f):
+    """Has f the shape of a w x h copy (either way round; the hash settles rotation)?"""
     W, H = size(f)
-    if not (W and H and w and h) or W * H <= w * h:
+    if not (W and H and w and h):
         return False
     r = max(w, h) / min(w, h)
     return abs(max(W, H) / min(W, H) - r) <= RATIO * r
+
+
+def fits(w, h, f):
+    """Could f be the original of a w x h copy: the same shape and more pixels."""
+    W, H = size(f)
+    return shape(w, h, f) and W * H > w * h
 
 
 def pick(h, cands):
@@ -242,6 +258,7 @@ def _swap(parsed, headers, root, Image):
     folders = list(parsed.get("folders") or [])
     by_link, by_name, by_folder, by_date, pools = {}, {}, {}, {}, {}      # media -> candidates, by the step that found them
     steps = (by_link, by_name, by_folder, by_date)
+    level = {}     # media -> files the link or the written name found with the copy's shape but no more pixels than it
     deadline, late, looked = time.monotonic() + BUDGET, [], []
     for m, (w, h, _) in copies.items():
         if time.monotonic() >= deadline:       # >=: the clock can read the same value twice on Windows
@@ -251,10 +268,13 @@ def _swap(parsed, headers, root, Image):
         name = names.get(m, "")
         src = SOURCE.search((parsed.get("sources") or {}).get(os.path.splitext(m)[0], ""))     # media = object id + extension
         ok = lambda fs: [f for f in fs if fits(w, h, f)]
+        flat = lambda fs: [f for f in fs if shape(w, h, f) and not fits(w, h, f)]
         if src:
-            by_link[m] = ok(drive.by_id(src.group(1)))
+            found = drive.by_id(src.group(1))
+            by_link[m], level[m] = ok(found), flat(found)
         if not by_link.get(m) and name and not default.match(name):
-            by_name[m] = ok(drive.by_name(name))
+            found = drive.by_name(name)
+            by_name[m], level[m] = ok(found), level.get(m, []) + flat(found)
         if not (by_link.get(m) or by_name.get(m)) and folders:
             if "folders" not in pools:          # one listing serves every image
                 pools["folders"] = drive.by_folders(folders)
@@ -268,6 +288,7 @@ def _swap(parsed, headers, root, Image):
     want = {f["id"]: f for step in steps for fs in step.values() for f in fs}     # in the order found
     if len(want) > MAX_THUMBS:
         drive.limit, want = True, dict(list(want.items())[:MAX_THUMBS])
+    want.update({f["id"]: f for fs in level.values() for f in fs})    # a few, outside the limit: they only decide what the report says
 
     def thumb(f):
         if f.get("thumbnailLink"):
@@ -277,21 +298,33 @@ def _swap(parsed, headers, root, Image):
 
     with ThreadPoolExecutor(max_workers=sd.upload_workers()) as ex:       # up to 3 at once, like the downloads of the copies
         hashes = dict(zip(want, ex.map(thumb, want.values())))
-    lines, new, picked, settled = [], {}, [], set()
+    lines, new, picked, settled, kept = [], {}, [], set(), []
     for m, (w, h, ch) in copies.items():
         cands = next((s[m] for s in steps if s.get(m)), [])
-        f, why = pick(ch, [(g, hashes[g["id"]]) for g in cands if hashes.get(g["id"]) is not None])
+        scored = [(g, hashes[g["id"]]) for g in cands if hashes.get(g["id"]) is not None]
+        f, why = pick(ch, scored)
         if why:
             lines.append("「%s」在交稿區對到兩張以上很像的圖，不猜，用文件裡的圖" % names.get(m, m))
         if f:
             picked.append((m, w, h, f))
         if f or why:
             settled.add(m)
-    # Say why the others keep the copy: no clue to search by, a search with no file of the right size, or files that do not match
+            continue
+        # Say why this one keeps the copy: its own file is no larger, or no candidate is the same picture, or none was compared
+        whole = [g for g in level.get(m, []) if hashes.get(g["id"]) is not None and apart(ch, hashes[g["id"]]) <= NEAR]
+        if whole:
+            kept.append(NOT_LARGER % ((names.get(m, m), whole[0]["name"]) + size(whole[0]) + (w, h)))
+            settled.add(m)
+        elif scored:
+            g, d = min(((g, apart(ch, gh)) for g, gh in scored), key=lambda x: x[1])
+            kept.append(NO_MATCH % (names.get(m, m), len(scored), g["name"], pct(d), SAME_PCT))
+        elif cands:
+            kept.append(UNCHECKED % (names.get(m, m), len(cands)))
+    # And for the rest: no clue to search by, or a search with no file of the right size
     blind = [m for m in looked if not any(m in s for s in steps)]
-    empty = [m for m in looked if m not in blind and not any(s.get(m) for s in steps)]
-    missed = [m for m in looked if any(s.get(m) for s in steps) and m not in settled]
-    why_not = [msg % len(ms) for msg, ms in ((NO_CLUE, blind), (NOT_FOUND, empty), (NO_MATCH, missed)) if ms]
+    empty = [m for m in looked if m not in blind and m not in settled and not any(s.get(m) for s in steps)]
+    why_not = [msg % len(ms) for msg, ms in ((NO_CLUE, blind), (NOT_FOUND, empty)) if ms]
+    unfound = [m for m in looked if m not in blind and m not in settled]       # searched for and still on the copy
 
     def fetch(f):
         if time.monotonic() >= deadline:
@@ -321,7 +354,7 @@ def _swap(parsed, headers, root, Image):
         parsed["body_media"] = [ren.get(x, x) for x in parsed["body_media"]]
         for p in parsed["pairs"]:
             p["media"] = ren.get(p["media"], p["media"])
-    return lines + why_not + [FOLDER_OUT] * drive.outside + [LIMIT] * drive.limit + late
+    return lines + kept + why_not + [FOLDER_OUT] * drive.outside + [LIMIT] * (drive.limit and bool(unfound)) + late
 
 
 def preview(parsed):
@@ -347,9 +380,10 @@ def name_defaults(parsed):
     (e.g. 20261203巨木 某某攝_1). Names the reporter wrote are kept."""
     tab = parsed.get("tab_title", "")
     default = _default_re(tab)
-    # Tab names often start with a date ("1201 山椒魚", "1103無人艇", "20260421鯨豚…"); the date is already in front of the name.
-    # Four digits count only as a month and day, so a year ("2026年回顧") or an episode number ("1384 我們的島") stays.
-    topic = re.sub(r"^(?:\d{8}|" + MMDD + r")[\s_\-]*", "", tab) or tab
+    # Tab names often start with a date ("1201 山椒魚", "1103無人艇", "261125大地…", "20260421鯨豚…"); the date is already in front of
+    # the name. Four and six digits count only as a date (MMDD, YYMMDD), and no date is cut out of a longer run of digits,
+    # so a year ("2026年回顧"), an episode number ("1384 我們的島") or another number ("12015 專題") stays.
+    topic = re.sub(r"^(?:\d{8}|\d{2}" + MMDD + r"|" + MMDD + r")(?!\d)[\s_\-]*", "", tab) or tab
     used = parsed.get("original_names", {})
     for p in parsed["pairs"]:
         m = default.match(p.get("name") or "")

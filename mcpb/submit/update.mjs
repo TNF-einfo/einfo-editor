@@ -33,7 +33,7 @@ export const DIST = "https://github.com/TNF-einfo/einfo-dist";
 export const RELEASE_PUBKEY_X = "8pV5PnIA7QDQBB0BJam7d4nEnt91RYF3qieH5YJwwj8";
 // The binary version when this shell was packaged: even a fresh install or a shell with a cleared cache rejects a replayed older signed version.
 // Windows has a zip only from this version on.
-export const MIN_BINARY_VERSION = "0.12.0";
+export const MIN_BINARY_VERSION = "0.15.0";
 export const CHECK_EVERY_MS = 6 * 3600_000;
 const RETRY_EVERY_MS = 10 * 60_000;                        // after a check that got no verified document (offline, or verification failed)
 

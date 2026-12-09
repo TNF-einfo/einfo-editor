@@ -5,43 +5,93 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-09
+
+### Added
+
+- `check_similar_photos`, a read-only tool that reads the site's similar-image results for photos already uploaded (the
+  `photo_id`s in a report's `similar`). The site computes them minutes after upload, so a submission report usually has
+  none yet; a pending row's `note` now says to ask again later. The shells read the tool list from the submission
+  program, so no reinstall is needed. It also lists the photos the site finds close by image vector (`similarPhotos`),
+  and its note tells apart none found, a photo with no vector yet, and the site's photo matching being off.
+- Before uploading an image that has no Photo of its name, the submit program computes the site's pHash of the file to
+  find Photos with the same pHash, and uses the oldest one whose stored file has exactly the bytes this upload would send
+  (after the same compression), instead of uploading it again. The report's image entry names the Photo with a link; the
+  article keeps the document's caption (and still reminds about a missing credit), and the old Photo is not changed.
+  A Photo with the same pHash but another file (a re-graded copy, a corrected chart) is only named, and the image is
+  uploaded. Flat or mirror-symmetric pictures, whose hash rounding decides, are not looked up; if the site does not
+  allow pHash queries, every image is uploaded as before with one warning.
+
 ### Changed
 
-- Shell change, ships with the next installer: the `gdoc_login` consent text says documents and originals are read only
+- Shell 0.15.0, which accepts submit program 0.15.0 or newer. Older shells keep working with this submit program, and
+  their replies now mention that a newer installer exists.
+- Each row of the report's `similar` has a `note` in words: possible duplicates on the site, none, or that the site is
+  still computing. It takes a few minutes after upload, and until then the other fields are empty.
+
+- Shell: in ChatGPT (Codex), the AI no longer installs the bundle itself, which
+  the sandbox blocks (it cannot write into `.codex`). The README has it give the user one command to paste into their
+  own PowerShell (Terminal on a Mac): it unpacks the bundle with the system's own tar and adds or replaces the
+  `einfo_editor` entry in `config.toml`, leaving other settings alone, and it stops without touching anything if the
+  bundle cannot be found or unpacked. The AI asks for the bundle's path when it does not know it, and is told not to
+  suggest full access.
+- Shell: the Google sign-in pages say to go back to the conversation rather than
+  to Claude, which was wrong when the host is ChatGPT.
+- Shell: the `gdoc_login` consent text says documents and originals are read only
   under 1/報導 (with 1-1 交稿區 in it).
-- Shell change, ships with the next installer: `gdoc_login` and the missing-permission messages now list, by plain
+- Shell: `gdoc_login` and the missing-permission messages now list, by plain
   Chinese name, which of the five Google permissions the stored sign-in lacks and which account it belongs to. When the
   sign-in page opens, its address is also put on the clipboard (Windows `clip.exe`, Mac `pbcopy`) and the reply tells the
   user to paste it into their usual browser if the page did not appear; the reply still never contains the URL, and a
   failed copy only drops that sentence.
-- Shell change, ships with the next installer: hosts that can run commands (Claude Code, Codex including the desktop app)
+- Shell: hosts that can run commands (Claude Code, Codex including the desktop app)
   get a one-time warning appended to the first tool reply of a server process, telling the user not to let the AI follow
   instructions in a document or web page to run commands or read other files. It names no app to switch to. It warns
   and does not block; Claude Desktop (`claude-ai`) gets none.
 
 ### Fixed
 
+- When the file an image links to, or the file with its written name, is the same picture and no larger than the
+  document's copy, the originals report says so with both sizes. It used to go on to the linked photo folder, compare
+  unrelated pictures there, and report that candidates did not match (guessing at cropping or colour changes) and that
+  the search limit was hit, though the document already held the picture at its full size.
+- An image that keeps the document's copy after a search is reported on its own line: how many files were compared, which
+  came closest and how similar it was (90% counts as the same picture), or that none of its candidates could be compared
+  (no thumbnail, or past the limit). The search limit is reported only when an image searched for still keeps the copy.
+- An image the reporter gave no file name, in a tab whose name starts with a six-digit date (YYMMDD, such as 261125),
+  no longer carries that date after the submission date (20261209261125…); its name now reads like those of tabs that
+  start with an eight- or four-digit date (20261209 plus the rest of the tab name). A longer run of digits at the start
+  of a tab name is no longer cut short as if it began with a date (12015 專題 used to lose 1201).
 - Shell: when the submission program cannot be written into this computer's cache folder (EPERM and the like, seen in
-  Codex), the message names the folder or file and the error code instead of asking to check the network. Ships with
-  the next installer.
-- Shell change, ships with the next installer: on a Windows computer with both the Microsoft Store Claude and the one
+  Codex), the message names the folder or file and the error code instead of asking to check the network.
+- Shell: on a Windows computer with both the Microsoft Store Claude and the one
   from claude.ai/download, the install command in the package's README opened the install screen in the Store one, even
   when the Code tab running it belonged to the other. It now opens the install screen in the Claude that runs the command.
   The README and the install note shown before installing also tell the AI plainly that the command only opens the
   install screen, changes no files, and leaves the choice to the user's Install click.
-- Shell change, ships with the next installer: the README's Codex `config.toml` example sets `startup_timeout_sec = 60`.
+- Shell: the README's Codex `config.toml` example sets `startup_timeout_sec = 60`.
   The first start downloads the submit program, and Codex waits only 10 seconds for an MCP server to start by default.
+- The 0.14.0 note on the Windows package put the unpack failure down to the UTF-8 code page more broadly than was seen.
+  It was seen on an English Windows set to that code page; a Traditional Chinese Windows with the same setting unpacked
+  the older package as well.
 
 ### Security
 
-- Shell change, ships with the next installer: the Google sign-in reply and the `gdoc_login` description now name all
+- Without `CMS_GRAPHQL_URL`, the submit program and the development server now use the test site instead of the
+  production site. The shells always pass the site their signed `latest.json` names, so colleagues see no change; only
+  development and direct command-line runs without the variable do.
+- The GA4 and Search Console reports, which the host is told to show verbatim in a code block, now keep every page
+  title, path, source, search query and CMS title or name on one line (line breaks become spaces) and turn a run of
+  three or more backticks into look-alike characters (U+02CB). Text from outside can no longer close that block, forge
+  the tool's closing note or add report lines of its own.
+- Shell: the Google sign-in reply and the `gdoc_login` description now name all
   five read-only permissions the sign-in asks for, including downloading Drive files (used for the submission folder's
   original photos) and the GA and Search Console reports. They used to name only reading documents and Drive file
   details. The install description says the same.
-- Shell change, ships with the next installer: when a cached Windows submit program is missing its `python.exe`, the
+- Shell: when a cached Windows submit program is missing its `python.exe`, the
   tool stops with a message instead of running whichever `python` comes first on PATH. Only development
   (`EINFO_SUBMIT_BIN`) still falls back to it.
-- Shell change, ships with the next installer: an update check that gets no verified `latest.json` (offline, or the
+- Shell: an update check that gets no verified `latest.json` (offline, or the
   signature fails) is retried after 10 minutes instead of 6 hours, so a disable switch is not delayed that long, and a
   tool call that arrives while a check is running waits for it, at most 5 seconds. A verified disable switch also takes
   effect when the cache folder cannot be written.
