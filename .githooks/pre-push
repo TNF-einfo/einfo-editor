@@ -14,7 +14,7 @@ input=$(cat)
 hooks_dir="$(cd "$(dirname "$0")" && pwd -P)"
 cd "$(git rev-parse --show-toplevel)"
 python server.py selfcheck >/dev/null
-python submit_docx.py --selfcheck >/dev/null      # runs submit_gdoc's too
+python einfo_submit.py --selfcheck >/dev/null      # runs submit_gdoc's too
 python before_after.py --selfcheck >/dev/null
 python cc_images.py --selftest >/dev/null
 python freeze/release.py --selftest >/dev/null    # release tool: signing, allowlist, preflight and secret-scan decisions

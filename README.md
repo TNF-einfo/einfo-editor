@@ -9,14 +9,17 @@ and never read member, donation, subscription or reading-history data.
 - `mcpb/`: the Claude Desktop shell (Node). On first use it downloads the submit program from the public
   [TNF-einfo/einfo-dist](https://github.com/TNF-einfo/einfo-dist) releases, checks its signature and SHA-256, caches it, and forwards tool
   calls to it. It also runs the per-user Google sign-in used to read Google Docs (`mcpb/submit/gdoc_auth.mjs`).
-- `submit_docx.py`, `submit_gdoc.py`, `cms.py`, `browser_session.py`: the submit program. It parses a Word file or a tab of the shared
+- `einfo_submit.py`, `submit_gdoc.py`, `cms.py`, `browser_session.py`: the submit program. It parses a Word file or a tab of the shared
   submission Google Doc, signs in to the CMS through a browser session, uploads photos and creates the draft.
+  `submit_docx.py` is the entry the shells run on Windows; it runs `einfo_submit.py`.
 - `server.py`: the same tools as a plain Python MCP server, for development.
 - `cc_images.py`, `before_after.py`, `before_after_page.html`: image search and a before/after comparison page. The shell keeps the image
   tools off unless `EINFO_IMAGE_TOOLS=true`.
 - `freeze/`: builds and releases the submit program (an embeddable-Python zip on Windows, PyInstaller on macOS through the
   `build-macos-submit` workflow, which only runs when started by hand).
 - `templates/`: the Word submission template editors use. Text that editors see stays in Traditional Chinese.
+- `tests/`: the selftests of the root modules, one `test_<module>.py` each. The modules' `--selfcheck` and `selftest`
+  entries run them, and the submit program ships with its own so the frozen build can run `--selfcheck` too.
 
 ## Development
 
@@ -29,19 +32,19 @@ git config core.hooksPath .githooks
 (cd mcpb && npm install)
 ```
 
-Work against the test site. `submit_docx.py` refuses to write anywhere else unless `EINFO_ALLOW_PROD=1` (`--prod`) is set, and that needs
+Work against the test site. `einfo_submit.py` refuses to write anywhere else unless `EINFO_ALLOW_PROD=1` (`--prod`) is set, and that needs
 the maintainer's approval each time.
 
-Checks (the pre-push hook runs the first six; CI runs all but the last):
+Checks (the pre-push hook runs the first six; CI runs all of them, the last one on Node 18 and 22):
 
 ```sh
 python server.py selfcheck
-python submit_docx.py --selfcheck
+python einfo_submit.py --selfcheck
 python before_after.py --selfcheck
 python cc_images.py --selftest
 python freeze/release.py --selftest
 python freeze/build_win_py.py --selftest
-python submit_docx.py templates/交稿模板.docx --dry-run
+python einfo_submit.py templates/交稿模板.docx --dry-run
 (cd mcpb && node server/index.js selfcheck)
 ```
 

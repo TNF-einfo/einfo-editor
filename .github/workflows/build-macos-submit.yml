@@ -1,6 +1,6 @@
 name: build-macos-submit
 
-# Freeze the Mac builds of the submit binary (`submit_docx.py` -> einfo-submit-macos-*) on a macOS runner.
+# Freeze the Mac builds of the submit binary (`einfo_submit.py` -> einfo-submit-macos-*) on a macOS runner.
 # Why CI: PyInstaller cannot cross-compile and the maintainer's machine is Windows; without these two binaries, Mac colleagues have no submit program.
 # These two are released to the public einfo-dist together with the Windows build, and the shell runs them only after downloading and verifying the signature.
 # Any account that can push to this repo decides the Mac binary's contents (CI builds the code on GitHub), so before a release the push activity

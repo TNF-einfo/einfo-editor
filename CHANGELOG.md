@@ -5,30 +5,10 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
-### Added
-
-- A `LICENSE` file with the MIT license the bundle manifest already declared.
-
-- `submit_gdoc` now also gives the new draft its section, category and one author (reporter, stringer, translator or
-  writer), picked from the submission folder the Google Doc sits in. Only records that already exist are attached, and
-  an author is attached only when exactly one name matches. The report's `byline` lists what was attached and what was
-  skipped, so check them in the CMS; a dry run only lists what would be attached.
-- After tagging a new draft, the submission program also connects up to three related posts: published posts from the
-  last five years that share the draft's less common tags, found on the public site's tag pages (the CMS only lists
-  other people's posts to admins). Tags on more than about 6,000 posts do not count. No model is involved. The report's
-  `related` lists each post with the tags it shares; when the CMS refuses the connection, the posts are listed as
-  suggestions instead, so check or change them in the CMS. When the upload has already run close to the host's time
-  limit, they are left out and the report says to connect them in the CMS.
-
 ### Changed
 
-- `submit_gdoc` now reads a Google Doc anywhere under the reporting folder 1/報導, the parent of 1-1 交稿區 (1-11編輯,
-  1-12 記者 and 1-13 專題與系列報導 are its other sub-folders), instead of only under 1-1 交稿區. Section, category and
-  author are still attached only to documents inside 1-1 交稿區; for the others they stay on the to-do list. Originals
-  for the pictures are looked for under 1/報導 too, so camera files kept in the reporters' photo folders are found.
 - Shell change, ships with the next installer: the `gdoc_login` consent text says documents and originals are read only
   under 1/報導 (with 1-1 交稿區 in it).
-
 - Shell change, ships with the next installer: `gdoc_login` and the missing-permission messages now list, by plain
   Chinese name, which of the five Google permissions the stored sign-in lacks and which account it belongs to. When the
   sign-in page opens, its address is also put on the clipboard (Windows `clip.exe`, Mac `pbcopy`) and the reply tells the
@@ -51,14 +31,6 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
   install screen, changes no files, and leaves the choice to the user's Install click.
 - Shell change, ships with the next installer: the README's Codex `config.toml` example sets `startup_timeout_sec = 60`.
   The first start downloads the submit program, and Codex waits only 10 seconds for an MCP server to start by default.
-- Dropdown markers written in a form the tool does not read, such as （下拉1）, （下拉註）, （下拉） or a note inside the
-  brackets like （下拉：…）, are now counted in one warning with up to three examples, instead of going into the body
-  unnoticed. Only （下拉註N） with its note in a paragraph of its own becomes a dropdown. In the submission folder 80 such
-  markers sit in 40 of 940 tabs.
-- The report's to-do list no longer says 標籤, 分類 or 記者 is empty when the tool has attached it to the draft. A field
-  the manuscript itself filled in still stays on the list.
-- The command-line report (`python submit_docx.py` or `submit_gdoc.py`) now prints the tags, byline and related posts
-  it attached or skipped, and why; before, only the MCP host saw them.
 
 ### Security
 
@@ -73,6 +45,57 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
   signature fails) is retried after 10 minutes instead of 6 hours, so a disable switch is not delayed that long, and a
   tool call that arrives while a check is running waits for it, at most 5 seconds. A verified disable switch also takes
   effect when the cache folder cannot be written.
+
+## [0.14.0] - 2026-12-09
+
+### Added
+
+- A `LICENSE` file with the MIT license the bundle manifest already declared.
+- `freeze/release.py verify` also reminds the maintainer when the public source repository (`TNF-einfo/einfo-editor`)
+  does not have the files of the release's `source_commit` yet. It only prints a reminder; the export is a separate step.
+- `submit_gdoc` now also gives the new draft its section, category and one author (reporter, stringer, translator or
+  writer), picked from the submission folder the Google Doc sits in. Only records that already exist are attached, and
+  an author is attached only when exactly one name matches. The report's `byline` lists what was attached and what was
+  skipped, so check them in the CMS; a dry run only lists what would be attached.
+- After tagging a new draft, the submission program also connects up to three related posts: published posts from the
+  last five years that share the draft's less common tags, found on the public site's tag pages (the CMS only lists
+  other people's posts to admins). Tags on more than about 6,000 posts do not count. No model is involved. The report's
+  `related` lists each post with the tags it shares; when the CMS refuses the connection, the posts are listed as
+  suggestions instead, so check or change them in the CMS. When the upload has already run close to the host's time
+  limit, they are left out and the report says to connect them in the CMS.
+
+### Changed
+
+- The selftests of the submit program and the root tools moved out of the source files into `tests/` (about 2,400
+  lines; `submit_gdoc.py` was 43% tests). Every `--selfcheck` and `selftest` entry works as before, and the submit
+  program ships with the tests it runs, so the check the shell runs after each update is unchanged.
+- `parse_loose` in `submit_gdoc.py`, the parse for a tab without the title label (309 lines), is split into five named
+  steps: paragraphs, what comes before the title, the title, the short lines after it, and the body. Behaviour is
+  unchanged.
+- The submit program's main file is now `einfo_submit.py` (it was `submit_docx.py`). `submit_docx.py` stays as the small
+  entry the shells run on Windows, so old and new shells work as before. Release names, tools and reports are unchanged,
+  except that the usage text and the two hints that name the file (looking up similar images with `--dupes`, and the
+  refusal to write to the production site) now say `einfo_submit.py`, as does the `submit_gdoc` description of the
+  development server (`server.py`).
+- `submit_gdoc` now reads a Google Doc anywhere under the reporting folder 1/報導, the parent of 1-1 交稿區 (1-11編輯,
+  1-12 記者 and 1-13 專題與系列報導 are its other sub-folders), instead of only under 1-1 交稿區. Section, category and
+  author are still attached only to documents inside 1-1 交稿區; for the others they stay on the to-do list. Originals
+  for the pictures are looked for under 1/報導 too, so camera files kept in the reporters' photo folders are found.
+
+### Fixed
+
+- The Windows package unpacks on Windows set to the UTF-8 code page ("Beta: Use Unicode UTF-8 for worldwide language
+  support"). Its one non-ASCII file name, the template the selfcheck reads, made the built-in `tar.exe` skip that file
+  and fail the whole unpack, so the shell could not install the submission program there. The package now holds the
+  template under an ASCII name, and the build stops on any non-ASCII name. Shells need no change.
+- Dropdown markers written in a form the tool does not read, such as （下拉1）, （下拉註）, （下拉） or a note inside the
+  brackets like （下拉：…）, are now counted in one warning with up to three examples, instead of going into the body
+  unnoticed. Only （下拉註N） with its note in a paragraph of its own becomes a dropdown. In the submission folder 80 such
+  markers sit in 40 of 940 tabs.
+- The report's to-do list no longer says 標籤, 分類 or 記者 is empty when the tool has attached it to the draft. A field
+  the manuscript itself filled in still stays on the list.
+- The command-line report (`python submit_docx.py` or `submit_gdoc.py`) now prints the tags, byline and related posts
+  it attached or skipped, and why; before, only the MCP host saw them.
 
 ## [0.13.0] - 2026-12-08
 
