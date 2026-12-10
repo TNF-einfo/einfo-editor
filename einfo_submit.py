@@ -32,7 +32,7 @@ from xml.etree import ElementTree as ET
 import style_check
 
 # The submit binary's version: this is what latest.json on einfo-dist states, and the shell compares against it. The shell's version is the manifest's version; the two are separate
-VERSION = "0.15.0"
+VERSION = "0.16.0"
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
@@ -144,7 +144,7 @@ def parse_docx(path):
         "zip": z,
     }
     parsed["pairs"] = _pair_images(items, parsed["body_media"])
-    return parsed
+    return extract_watermark(parsed)
 
 
 def _pair_images(items, body_media):
@@ -321,6 +321,52 @@ def cut_workspace(parsed):
         out["images"] = {o: u for o, u in parsed["images"].items() if o not in media}
     n = sum(1 for x in gone if items[x][1].strip() and not items[x][1].startswith(("【圖片】", "【圖說】")))
     return ["「%s」以下是寫稿的工作區（%d 段、%d 張圖），沒放進草稿，要用請自己貼進後台" % (_bare(items[start][1]), n, len(media))], out
+
+
+# spec 025: a watermark goes on only what the editor marks. The marker is part of the manuscript, so it is taken out before anything
+# else reads the caption or the body (file names, the draft, style reminders)
+WM_PICTURE = re.compile(r"\s*[（(]\s*加浮水印\s*[）)]")   # inside a picture's caption, spaces inside the brackets allowed
+WM_ALL = "全文圖片加浮水印"                              # a line of its own in the body, above the writer's workspace
+WM_WORD = "加浮水印"
+
+
+def extract_watermark(parsed):
+    """Take the watermark markers out of a parsed manuscript: a caption containing 「（加浮水印）」 marks that picture, a body line
+    「全文圖片加浮水印」 marks every picture. Each marked pair gets "watermark": True; the markers are removed from the captions (a caption
+    left empty goes, and the caption's styles and links shift with the text) and the line from the body, with items, spans and the pairs' idx
+    shifted as `_without` does. A line below the first working-area heading (備用標, 刪掉的段落 ...) is left alone: that part never reaches
+    the draft, so it must not decide what happens to it. `parsed` itself is never changed, and without a marker it comes back as it was."""
+    items, spans, pairs = parsed["items"], parsed.get("spans") or {}, parsed.get("pairs", [])
+    end = next((i for i, (k, t) in enumerate(items) if _workspace(k, t)), len(items))
+    every = {i for i, (k, t) in enumerate(items) if i < end and k in ("p", "h2", "h3", "h4", "list") and _bare(t) == WM_ALL}
+    if not every and not any(WM_PICTURE.search(p["caption"]) for p in pairs):
+        return parsed
+    items, spans, gone, out = list(items), dict(spans), set(every), []
+    for p in pairs:
+        marked = bool(WM_PICTURE.search(p["caption"]))
+        q = dict(p, watermark=marked or bool(every))
+        if marked:
+            q["caption"] = WM_PICTURE.sub("", p["caption"]).strip()
+            at = p["idx"] + 1                         # the caption's own line, when the pair has one
+            if at < len(items) and items[at][1].startswith("【圖說】"):
+                if q["caption"]:
+                    text, sp = items[at][1], list(spans.get(at, []))
+                    for m in reversed(list(WM_PICTURE.finditer(text))):
+                        text, sp = _cut(text, sp, m.start(), m.end(), [])
+                    items[at] = (items[at][0], text)
+                    if sp:
+                        spans[at] = sp
+                else:
+                    gone.add(at)
+        out.append(q)
+    return _without(dict(parsed, pairs=out), gone, items, spans)
+
+
+def _watermark_left(items):
+    """A note for every body line that still says 「加浮水印」 after the markers were taken out: a marker mistyped (a full stop after the
+    line, 「浮水印」 alone ...) would otherwise be published as text without anyone noticing."""
+    return ["內文裡還有「%s」，工具認得的標記只有圖說裡的「（加浮水印）」和單獨一行的「全文圖片加浮水印」，這段會照原文進草稿，請核對：「%s」"
+            % (WM_WORD, t.replace("\v", " ")[:24]) for k, t in items if WM_WORD in t and k != "table"]
 
 
 def split_citations(parsed):
@@ -795,6 +841,7 @@ def resolve_photos(parsed, gql, headers=None):
     headers: identity read once by the caller and shared by every thread, so no thread rereads the login cookie."""
     import threading
     from concurrent.futures import ThreadPoolExecutor, as_completed
+    import watermark                       # spec 025
     photos, actions, warnings = {}, [], []
     if parsed["pairs"] and any(p["media"] is None for p in parsed["pairs"]):
         warnings.append("【圖片】標記 %d 組、正文圖檔 %d 張——數量不符，全部留佔位不猜"
@@ -807,9 +854,22 @@ def resolve_photos(parsed, gql, headers=None):
     ph = {"off": None}                     # spec 024: why the site cannot be asked by pHash, once it said so
 
     class _Zip:                            # one ZipFile object is not safe to read from several threads at once
+        def __init__(self, mark=False):
+            # spec 025: with mark the bytes come back with the watermark on; `state` is None (not asked), True (on) or the reason it could not be put on
+            self.mark, self.state, self.kept = mark, None, {}
+
         def read(self, media):
+            if media in self.kept:             # the same bytes for the pHash look-up and the upload, without reading the file again
+                return self.kept[media]
             with zlock:
-                return parsed["zip"].read(media)
+                data = parsed["zip"].read(media)
+            if not self.mark:
+                return data
+            try:                               # one decode says whether the logo is already there and, if not, puts it on
+                self.kept[media], self.state = watermark.process(data)
+            except Exception as e:             # the file goes up as it is; a file that is no image is refused by the upload as before
+                self.kept[media], self.state = data, (str(e) or type(e).__name__)[:80]
+            return self.kept[media]
 
     def run(ks):
         out = {}
@@ -817,14 +877,15 @@ def resolve_photos(parsed, gql, headers=None):
             if stop.is_set():
                 break
             pair = pairs[k]
+            z = _Zip(pair.get("watermark"))
             try:
                 photo = _find_photo(gql, pair["name"])
                 action, note, same = "既有", None, None
                 if photo is None and pair["media"] is not None and not stop.is_set() and not ph["off"]:
-                    photo, same = _same_photo(gql, _Zip(), pair["media"], ph)      # spec 024, before any upload
+                    photo, same = _same_photo(gql, z, pair["media"], ph)      # spec 024, before any upload
                     action = "既有（站上同一張）"
                 if photo is None and pair["media"] is not None and not stop.is_set():
-                    photo, note = _upload_retry(gql, _Zip(), pair["media"], pair["name"], pair["caption"], headers, stop)
+                    photo, note = _upload_retry(gql, z, pair["media"], pair["name"], pair["caption"], headers, stop)
                     with lock:
                         uploaded[0] += 1
                     action = "新上傳"
@@ -838,7 +899,7 @@ def resolve_photos(parsed, gql, headers=None):
             except BaseException:          # an interrupt: stop the others at once, then let it go up
                 stop.set()
                 raise
-            out[k] = (photo, action, note, same)
+            out[k] = (photo, action, note, same, z.state)
         with lock:
             done.update(out)
 
@@ -878,15 +939,24 @@ def resolve_photos(parsed, gql, headers=None):
         raise (cms.LoginExpired if login else RuntimeError)(
             "上稿到第 %d／%d 張圖時失敗" % (k + 1, total) + _resume_hint(e, uploaded[0])) from e
     for k, pair in enumerate(pairs):
-        photo, action, note, same = done[k]
+        photo, action, note, same, wm = done[k]
         if photo is None:
             actions.append({"name": pair["name"], "action": "留佔位（無法配對圖檔）"})
             continue
+        if pair.get("watermark"):          # spec 025: say what became of each mark, so no picture is left to guess
+            if action == "既有":
+                warnings.append("站上已有同名的圖，沒有重傳，所以沒加浮水印：" + pair["name"])
+            elif wm == watermark.ALREADY:
+                warnings.append("這張看起來已經有環資浮水印，沒有再壓，請核對：" + pair["name"])
+            elif wm is not True:
+                warnings.append("浮水印沒加上（%s），圖照原樣上傳：%s" % (wm, pair["name"]))
         if action in ("新上傳", "既有（站上同一張）") and not any(c in pair["caption"] for c in CREDIT):   # only a reminder; the caption is this document's
             warnings.append("圖說沒寫出處，%s記得到後台補：%s" % ("已照傳，" if action == "新上傳" else "", pair["name"]))
         photos[pair["idx"]] = (photo, pair["caption"])
         actions.append({"name": pair["name"], "photo_id": photo["id"], "action": action,
-                        **({"shrunk": note} if note else {}), **({"same": same} if same else {})})
+                        **({"shrunk": note} if note else {}), **({"same": same} if same else {}),
+                        **({"watermark": True} if pair.get("watermark") and wm is True and action != "既有" else {}),
+                        **({"watermark_existing": True} if pair.get("watermark") and wm == watermark.ALREADY and action != "既有" else {})})
     if ph["off"]:
         warnings.append(ph["off"])
     return photos, actions, warnings
@@ -1252,7 +1322,7 @@ def submit_parsed(parsed, report, dry_run=False):
     parsed, ann_warn = extract_annotations(parsed)       # after the references: a note paragraph is where the references range ends
     if citations:
         report["citations"] = len(citations["blocks"])
-    cite_warn = cut_warn + ann_warn + cite_warn
+    cite_warn = cut_warn + ann_warn + cite_warn + _watermark_left(parsed["items"])      # spec 025: a marker that was mistyped is still text
     # spec 015: reminders only, the draft is not changed
     report["style"] = style_check.check(parsed.get("title") or report.get("title"), parsed["items"])
     if dry_run:
@@ -1260,8 +1330,11 @@ def submit_parsed(parsed, report, dry_run=False):
         report["warnings"] += cite_warn + _orphan_captions(content)
         report["blocks"] = dict(Counter(b["type"] for b in content["blocks"]))
         report["images"] = [{"name": p["name"], "media": p["media"],
-                             "credit": any(c in p["caption"] for c in CREDIT)}
+                             "credit": any(c in p["caption"] for c in CREDIT),
+                             **({"watermark": True} if p.get("watermark") and p["media"] is not None else {})}     # a picture with no file is a placeholder: nothing to mark
                             for p in parsed["pairs"]]
+        if any(p.get("watermark") for p in parsed["pairs"]):      # spec 025: what a real run would mark
+            report["watermark"] = [p["name"] for p in parsed["pairs"] if p.get("watermark") and p["media"] is not None]
         report["dry_run"] = True
         if parsed.get("byline_plan"):
             report["byline"] = attach_byline(None, None, parsed["byline_plan"], None, dry_run=True)
@@ -1305,6 +1378,10 @@ def submit_parsed(parsed, report, dry_run=False):
     report["draft_title"] = created["title"]
     report["blocks"] = dict(Counter(b["type"] for b in content["blocks"]))
     report["images"] = actions
+    if any(p.get("watermark") for p in parsed["pairs"]):          # spec 025: the pictures that really carry the watermark
+        report["watermark"] = [a["name"] for a in actions if a.get("watermark")]
+        if any(a.get("watermark_existing") for a in actions):     # marked, but the picture already carries the logo: left as it is, for the editor to check
+            report["watermark_existing"] = [a["name"] for a in actions if a.get("watermark_existing")]
     # Check only newly uploaded images: existing ones were matched earlier
     report["similar"] = check_duplicates(
         gql, [a["photo_id"] for a in actions if a.get("action") == "新上傳"])
@@ -1356,6 +1433,10 @@ def _print_report(report):
         print("圖片：")
         for x in report["images"]:
             print("  - " + json.dumps(x, ensure_ascii=False))
+    if "watermark" in report:
+        print("浮水印（%s）：%s" % ("預計加在" if report.get("dry_run") else "已加在", "、".join(report["watermark"]) or "沒有"))
+    if report.get("watermark_existing"):
+        print("本來就有浮水印、沒再壓：" + "、".join(report["watermark_existing"]))
     if report.get("originals"):
         print("交稿區原圖：")
         for x in report["originals"]:
@@ -1398,6 +1479,8 @@ def _emit_json(run):
 def _selfcheck():
     from tests.test_einfo_submit import _selfcheck as run   # spec 022: the selftests live in tests/
     run()
+    from tests.test_watermark import _selfcheck as watermark_check   # spec 025
+    watermark_check()
 
 
 def main():

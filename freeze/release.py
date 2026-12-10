@@ -3,7 +3,8 @@
     python freeze/release.py keygen [key file]                  # make the signing key (password-protected PEM) and print the public key to paste into the shell
     python freeze/release.py preflight --mac-run <run id>       # preflight: working tree, whether HEAD is pushed, the Mac CI headSha, push activity
     python freeze/release.py scan <file or folder...>           # secret scan: unpack PyInstaller archives and zips and scan every entry, printing only hit or no hit, never values
-    python freeze/release.py manifest <release folder> --cms-site {test,prod} [--min-shell X] [--disabled text]   # make latest.json (min_shell defaults to 0.10.0 and may not be lower; prod needs >= 0.11.0)
+    python freeze/release.py manifest <release folder> --cms-site {test,prod} [--min-shell X] [--shell-latest X] [--disabled text]   # make latest.json (min_shell defaults to 0.10.0 and may not be lower; prod needs >= 0.11.0;
+                                                                       # shell_latest defaults to the shell in mcpb/manifest.json; a lower one, not below min_shell, silences the reinstall reminder)
     python freeze/release.py sign <release folder> [--key key file]   # signed by the maintainer in person: terminal or SSH, passphrase typed on the keyboard
     python freeze/release.py upload <release folder> --notes one-line change [--draft] [--dry-run]   # only five files allowed; verify the signature, rescan, then gh release create (--draft: not published, for a check first)
     python freeze/release.py verify <version>                   # download from the public URL without GitHub credentials, verify signature and SHA-256, then run the shell with an empty cache;
@@ -396,13 +397,25 @@ def binary_version(zip_blob=None):
     return m.group(1) if m else die("VERSION not found in einfo_submit.py")
 
 
-def cmd_manifest(folder, min_shell, cms_site, disabled):
+def check_shell_latest(shell_latest, min_shell, shipped):
+    """--shell-latest: a version between min_shell and the shell in mcpb/manifest.json (a higher one would announce an installer that does not exist)."""
+    if not VER.match(shell_latest or "") or not VER.match(min_shell or ""):
+        die("--shell-latest and --min-shell must be x.y.z version numbers")
+    v = lambda t: tuple(map(int, t.split(".")))
+    if not v(min_shell) <= v(shell_latest) <= v(shipped):
+        die("--shell-latest %s must be between min_shell %s and the shell in mcpb/manifest.json %s" % (shell_latest, min_shell, shipped))
+    return shell_latest
+
+
+def cmd_manifest(folder, min_shell, cms_site, disabled, shell_latest=None):
     files = {n: (folder / n).read_bytes() for n in PKEYS if (folder / n).is_file()}
     version, head = binary_version(), run("git", "rev-parse", "HEAD")
     got = binary_version(files[WIN_ZIP]) if WIN_ZIP in files else version   # the sources inside the zip must be the same version as this copy
     if got != version:
         die("einfo_submit.py in the Windows zip is %s, but the source is %s" % (got, version))
     shell = json.loads((ROOT / "mcpb" / "manifest.json").read_text(encoding="utf-8"))["version"]
+    if shell_latest is not None:
+        shell = check_shell_latest(shell_latest, min_shell, shell)
     doc = build_manifest(files, version, head, min_shell, shell, cms_site, disabled)
     (folder / "latest.json").write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     sig = folder / "latest.json.sig"
@@ -627,6 +640,14 @@ def _selftest():
             raise AssertionError("trailing newline in a version should be blocked")
         except SystemExit:
             pass
+        # --shell-latest: kept when between min_shell and the shipped shell, refused when below min_shell, above the shell, or not a version
+        assert check_shell_latest("0.12.0", "0.12.0", "0.15.0") == "0.12.0" and check_shell_latest("0.15.0", "0.12.0", "0.15.0") == "0.15.0"
+        for bad in (("0.11.9", "0.12.0", "0.15.0"), ("0.15.1", "0.12.0", "0.15.0"), ("v1", "0.12.0", "0.15.0"), ("0.15.0\n", "0.12.0", "0.15.0")):
+            try:
+                check_shell_latest(*bad)
+                raise AssertionError("should have been blocked: %s" % (bad,))
+            except SystemExit:
+                pass
         # The manifest command refuses to run without --cms-site (argparse stops it before anything is read or written)
         r = subprocess.run([sys.executable, __file__, "manifest", str(rel)], capture_output=True, timeout=60)
         assert r.returncode != 0 and b"--cms-site" in r.stderr, r.stderr[-300:]
@@ -726,6 +747,7 @@ def main(argv=None):
     s.add_argument("folder", type=pathlib.Path)
     s.add_argument("--cms-site", required=True, choices=CMS_SITES)
     s.add_argument("--min-shell", default=MIN_SHELL)
+    s.add_argument("--shell-latest", default=None)
     s.add_argument("--disabled", default=None)
     s = sub.add_parser("sign")
     s.add_argument("folder", type=pathlib.Path)
@@ -751,7 +773,7 @@ def main(argv=None):
         if scan(paths, a.canary):
             raise SystemExit(1)
     elif a.cmd == "manifest":
-        cmd_manifest(a.folder, a.min_shell, a.cms_site, a.disabled)
+        cmd_manifest(a.folder, a.min_shell, a.cms_site, a.disabled, a.shell_latest)
     elif a.cmd == "sign":
         cmd_sign(a.folder, a.key)
     elif a.cmd == "upload":

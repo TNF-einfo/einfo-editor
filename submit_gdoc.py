@@ -449,14 +449,15 @@ def _hidden(dtab):
 
 
 def _flag(parsed, dtab):
-    """Notes that do not depend on the layout: hidden text, and file names the reporter wrote that hold more than a name."""
+    """What does not depend on the layout: notes on hidden text and on file names the reporter wrote that hold more than a name, and
+    the watermark markers (spec 025), taken out here so every later step sees clean captions and body."""
     parsed["warnings"] += _hidden(dtab)
     default = gdoc_originals._default_re(parsed["tab_title"])
     for k, p in enumerate(parsed["pairs"]):
         name = p.get("name") or ""
         if SENTENCE.search(name) and not default.match(name):
             parsed["warnings"].append("第 %d 張圖的檔名夾了句子或網址，照用，請確認：「%s」" % (k + 1, name.replace("\v", " ")[:30]))
-    return parsed
+    return sd.extract_watermark(parsed)
 
 
 def _det(text, spans):

@@ -3,7 +3,37 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/). History before 0.10.0 is kept in a private archive.
 
-## [Unreleased]
+## [0.16.0] - 2026-12-10
+
+### Added
+
+- `freeze/release.py manifest --shell-latest X` (release tooling): sets latest.json's `shell_latest` below the shell in
+  `mcpb/manifest.json` (not below `min_shell`), so a release can leave the "reinstall for the newer installer" reminder
+  off. Without the flag nothing changes.
+
+- Opt-in watermark. When the editor marks it in the manuscript, the submit program puts the white EIC logo in the
+  bottom-right corner of the picture before it is uploaded (logo width 22.75% of the image width, right and bottom margins
+  3.75% of the width; the picture keeps its format, and a JPEG is saved at quality 92 with its EXIF and colour profile).
+  A picture is marked by `（加浮水印）` in its caption, and every picture by a body line `全文圖片加浮水印`; the markers are
+  taken out while parsing, so they reach neither the draft nor the file names. Both the Google Doc and the `.docx` input
+  support it, and a manuscript without a marker is handled exactly as before. The report lists the marked pictures under
+  `watermark` (a dry run lists the ones it would mark). A picture the site already has under the same name is not uploaded
+  again and so not marked, and an animation cannot be marked; the report says so for each, and the picture goes up as it
+  was. `templates/README.md` explains the markers. The marker may have spaces inside the brackets; a 「全文圖片加浮水印」 line
+  below the writer's working-area heading (備用標, 刪掉的段落 ...) is ignored, and any other text that still says 「加浮水印」
+  after the markers are taken out is reported, so a mistyped marker is not published unnoticed.
+- Before marking a picture, the submit program checks whether the EIC logo is already in its bottom-right corner (a picture
+  from the submission folder may carry it). It compares the shape of the logo with the picture's own detail there, at
+  scales from 20% to 25% of the width and at small offsets, so a logo over pale or patterned ground is still found, while a
+  bright corner, snow, white text or a white patch is not. A picture that has it is not marked again but uploaded as it is,
+  with a warning, and is listed under `watermark_existing` in the report. Only pictures the editor marked are looked at.
+  It is a safety net: a faint mark, a picture under about 400 px wide or a mark placed far from the usual spot is not
+  recognised.
+- The watermark step handles more kinds of picture: an MPO photo is a still (not an animation); a CMYK or grey JPEG is
+  converted to RGB through its profile, and a profile that is not RGB is no longer written back; a 16-bit grey PNG is scaled
+  to 8 bits; an opaque WebP stays without alpha; a still GIF is re-quantised and a transparent GIF is refused with a reason;
+  a very low, wide picture gets a smaller logo instead of a cut-off one; pictures over 64 megapixels or 100 MB, or under
+  200×80 px, are left as they are with a reason. A picture is decoded once for both the check and the mark.
 
 ## [0.15.0] - 2026-12-09
 

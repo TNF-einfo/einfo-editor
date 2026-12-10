@@ -60,6 +60,8 @@ def main():
            "--exclude-module", "numpy",
            # Bundle the template too: only then can the frozen binary run --selfcheck (the release smoke test)
            "--add-data", f"{ROOT / 'templates' / '交稿模板.docx'}{sep}templates",
+           # The watermark logo (spec 025), where watermark.py looks for it
+           "--add-data", f"{ROOT / 'assets' / 'eic-logo-white.png'}{sep}assets",
            # The selftests --selfcheck runs live in tests/: name exactly the ones the Windows build ships (one list), so the
            # tests of tools outside the submit program never get in
            *[x for s in SOURCES if s.startswith("tests/test_") for x in ("--hidden-import", s.removesuffix(".py").replace("/", "."))],
