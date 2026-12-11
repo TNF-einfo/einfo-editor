@@ -1,7 +1,8 @@
-"""Opt-in image watermark (spec 025): the white EIC logo in the bottom-right corner, applied to the bytes just before upload.
+"""Opt-in image watermark (spec 025): the white EIC logo in the bottom-right corner (or, when the editor asks, bottom-left: spec 031),
+applied to the bytes just before upload.
 
 Geometry is what the 11-13 COP17 article used, measured from a picture carrying the official watermark: the logo is 22.75% of
-the image width, the right and bottom margins are 3.75% of the width, no shadow. The result keeps the picture's format: JPEG at
+the image width, the side and bottom margins are 3.75% of the width, no shadow. Bottom-left mirrors the position, not the logo. The result keeps the picture's format: JPEG at
 quality 92 with no chroma subsampling (EXIF and colour profile kept), other formats in their own format.
 The logo is assets/eic-logo-white.png (white, alpha kept), found next to this file or, in the frozen binary, in its bundle folder.
 
@@ -112,8 +113,9 @@ def _save(pic, fmt, exif, icc):
     return out.getvalue()
 
 
-def _paste(pic):
-    """Put the logo on `pic` (RGB or RGBA) in place. Only the corner is composited, so nothing the size of the picture is copied."""
+def _paste(pic, left=False):
+    """Put the logo on `pic` (RGB or RGBA) in place, bottom-right or bottom-left. Only the corner is composited, so nothing the size of the
+    picture is copied."""
     from PIL import Image
     w, h = pic.size
     logo = _logo()
@@ -122,27 +124,27 @@ def _paste(pic):
     if lh > round(h * MAX_LOGO_H):                 # a very low picture: the logo shrinks instead of being cut off
         lh = max(1, round(h * MAX_LOGO_H))
         lw = max(1, round(lh * logo.width / logo.height))
-    x, y = w - round(w * MARGIN_R) - lw, h - min(round(w * MARGIN_B), round(h * 0.25)) - lh
+    x, y = round(w * MARGIN_R) if left else w - round(w * MARGIN_R) - lw, h - min(round(w * MARGIN_B), round(h * 0.25)) - lh
     corner = pic.crop((x, y, x + lw, y + lh)).convert("RGBA")
     corner.alpha_composite(logo.resize((lw, lh), Image.LANCZOS))
     pic.paste(corner if pic.mode == "RGBA" else corner.convert("RGB"), (x, y))
 
 
-def apply(data):
-    """The image bytes with the logo on them, in the same format. Raises ValueError for what cannot be marked (see _decode); the caller
-    decides what to do (the upload tells the editor and sends the file as it is)."""
+def apply(data, left=False):
+    """The image bytes with the logo on them (bottom-left when `left`), in the same format. Raises ValueError for what cannot be marked (see
+    _decode); the caller decides what to do (the upload tells the editor and sends the file as it is)."""
     pic, fmt, exif, icc = _decode(data)
-    _paste(pic)
+    _paste(pic, left)
     return _save(pic, fmt, exif, icc)
 
 
-def process(data):
-    """(bytes, state) with one decode for both steps: state is ALREADY when the picture already carries the logo (the bytes come back as they
-    were), True when the logo was put on. Raises ValueError as apply does."""
+def process(data, left=False):
+    """(bytes, state) with one decode for both steps: state is ALREADY when the picture already carries the logo in either bottom corner (the
+    bytes come back as they were), True when the logo was put on (bottom-left when `left`). Raises ValueError as apply does."""
     pic, fmt, exif, icc = _decode(data)
     if _looks_marked(pic):
         return data, ALREADY
-    _paste(pic)
+    _paste(pic, left)
     return _save(pic, fmt, exif, icc), True
 
 
@@ -208,14 +210,16 @@ def _correlate(detail, box, tmpl):
     return (num / math.sqrt(den * tt) if den > 0 and tt else 0.0), per, (num / tt if tt else 0.0)
 
 
-def _scan(pic):
-    """(correlation, strips, slope, share of stroke pixels that are white) of the best place and size for the logo in the corner of `pic`, or None
-    when the picture cannot hold it."""
+def _scan(pic, left=False):
+    """(correlation, strips, slope, share of stroke pixels that are white) of the best place and size for the logo in the bottom-right (or, with
+    `left`, bottom-left) corner of `pic`, or None when the picture cannot hold it. On the left only the position is mirrored, not the logo."""
     from PIL import Image
     W, H = pic.size
     if W < MIN_W or H < MIN_H:
         return None
-    reg = pic.crop((W - min(W, round(0.34 * W)), H - min(H, round(0.13 * W)), W, H))
+    cw = min(W, round(0.34 * W))
+    reg = pic.crop((0 if left else W - cw, H - min(H, round(0.13 * W)), cw if left else W, H))
+    at = lambda nw, work, lw: round(work * MARGIN_R) if left else nw - round(work * MARGIN_R) - lw    # the logo's left edge at the standard place
     if reg.mode == "RGBA":                                                # transparent pixels show black, as on a dark page
         bg = Image.new("RGB", reg.size, (0, 0, 0))
         bg.paste(reg, mask=reg.getchannel("A"))
@@ -231,7 +235,7 @@ def _scan(pic):
         lh, tmpl = _template(lw, blur)
         for dx in range(-span, span + 1):
             for dy in range(-span, span + 1):
-                x, y = nw - round(work * MARGIN_R) + dx - lw, nh - round(work * MARGIN_B) + dy - lh
+                x, y = at(nw, work, lw) + dx, nh - round(work * MARGIN_B) + dy - lh
                 if 0 <= x and 0 <= y and x + lw <= nw and y + lh <= nh:
                     cands.append((_correlate(detail, (x, y, x + lw, y + lh), tmpl)[0], scale, dx / work, dy / work))
     cands.sort(reverse=True)
@@ -250,7 +254,7 @@ def _scan(pic):
             lh, tmpl = _template(lw, blur)
             for a in range(-3, 4):
                 for b in range(-3, 4):
-                    x = nw - round(work * MARGIN_R) + round(dx * work) + a - lw
+                    x = at(nw, work, lw) + round(dx * work) + a
                     y = nh - round(work * MARGIN_B) + round(dy * work) + b - lh
                     if 0 <= x and 0 <= y and x + lw <= nw and y + lh <= nh:
                         ncc, per, slope = _correlate(detail, (x, y, x + lw, y + lh), tmpl)
@@ -271,24 +275,29 @@ def _is_mark(s):
 
 
 def _looks_marked(pic):
-    try:
-        s = _scan(pic)
-        return bool(s) and _is_mark(s)
-    except Exception:
-        return False
+    """Either bottom corner carries the logo (the right one first: it is where the logo usually is)."""
+    for left in (False, True):
+        try:
+            s = _scan(pic, left)
+            if s and _is_mark(s):
+                return True
+        except Exception:
+            pass
+    return False
 
 
-def score(data):
-    """(correlation, weakest strip, slope, white share) of the best place and size, for measuring; None when the picture cannot hold the logo."""
+def score(data, left=False):
+    """(correlation, weakest strip, slope, white share) of the best place and size in one bottom corner, for measuring; None when the picture
+    cannot hold the logo."""
     try:
-        s = _scan(_decode(data)[0])
+        s = _scan(_decode(data)[0], left)
     except Exception:
         return None
     return s and (s[0], min(s[1]), s[2], s[3])
 
 
 def detect(data):
-    """True when the picture looks as if it already carries the logo (see the rule above); False when unsure, including a picture that cannot be read.
+    """True when the picture looks as if it already carries the logo in either bottom corner (see the rule above); False when unsure, including a picture that cannot be read.
     shortcut: a faint mark, a picture under about 400 px wide or a mark placed very differently is not recognised; it is a safety net, and
     the editor is still told not to mark pictures that already have the logo."""
     try:

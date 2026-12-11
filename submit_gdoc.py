@@ -148,41 +148,131 @@ TOP_FOLDERS = {"1_台灣新聞": ("時事新聞", ["台灣新聞"], None), "2_�
                "4_專欄": ("專欄", [], "writers"), "5_副刊": ("副刊", [], None)}
 # Folders under 1_台灣新聞 whose document name is the person; any other "<X>交稿區" folder is the person X itself.
 TW_DOC_FOLDERS = {"編輯交稿區": "reporters", "外稿交稿區": "stringers"}
-BYLINE_LABEL = {"reporters": "記者", "stringers": "特約記者", "translators": "編譯", "writers": "文"}
+BYLINE_LABEL = {"reporters": "記者", "stringers": "特約記者", "translators": "編譯", "writers": "文", "reviewers": "審校", "sources": "稿源"}
 _LEAD = re.compile(r"^\d{4}(?:年\d{1,2}月|\d{1,3})?[\s_]*")           # 2026, 2026年3月, 202603, 2026012
 _NOTE = re.compile(r"[(（][^)）]*[)）]")
+# The byline at the top of the body (12-11): label -> author field. "文" (and 撰文, 撰稿, 作者) is decided in byline_plan: the
+# folder's field when it names the folder's person, 記者 for an in-house report, else 文, never 編譯. 整理 and 採訪 have no field.
+BODY_ROLES = {"特約記者": "stringers", "實習記者": "reporters", "記者": "reporters", "編譯": "translators", "翻譯": "translators",
+              "審校": "reviewers", "稿源": "sources", "撰文": "文", "撰稿": "文", "作者": "文", "文": "文", "整理": None, "採訪": None}
+_ROLES = "|".join(sorted(BODY_ROLES, key=len, reverse=True))          # longest first: 特約記者 before 記者
+ROLE_FIRST = re.compile(r"(%s)\s*[／/：:]\s*(.*)" % _ROLES)           # 文／某某, 編譯：某某
+ROLE_LAST = re.compile(r"(.+?)\s*(編譯|翻譯|審校|採訪|整理)")         # 王小明 編譯: the international desk's order, read only on a line cut by "；"
+# 編譯：甲；審校：乙, 編譯：甲／審校：乙 and 乙 審校  稿源：丙
+BYLINE_CUT = re.compile(r"\s*[；;]\s*|\s*[／/]\s*(?=(?:%s)\s*[／/：:])|\s+(?=(?:%s)\s*[／/：:])" % (_ROLES, _ROLES))
+COLUMN_HEAD = re.compile(r"^\d{0,2}\s*專欄(?:使用守則|編輯紀錄)")
 
 
 def _clean(name):
     return _NOTE.sub("", _LEAD.sub("", name.strip())).strip().removesuffix("交稿區").strip()
 
 
-def byline_plan(chain, doc_name):
-    """chain: folder names from the submission folder's child down to the document's parent. Returns None (touch nothing) or
-    {"section", "categories", "field", "person", "notes"}; "person" is the name to match, None when no byline is planned."""
+def _is_name(n):
+    if re.search(r"[A-Za-z]", n):
+        return re.fullmatch(r"[A-Za-z][A-Za-z .'’\-]{0,39}", n) is not None
+    return re.fullmatch(r"[^\W\d_]{2,6}|[^\W\d_]+(?:[·‧・][^\W\d_]+)+", n) is not None
+
+
+def _person(label, n):
+    """One name as written in a byline -> (label, the name to look up): no brackets, no 環境資訊中心 in front, a title in front
+    (特約記者 某某) becomes the label, a job title after a space is dropped."""
+    n = re.sub(r"\s*[（(].*", "", n)                                # an unclosed bracket as well
+    n = re.sub(r"^環境資訊中心\s*|\s*(?:綜合外電|報導)$", "", n.strip())
+    m = re.fullmatch(r"(特約記者|實習記者|記者)\s*(.+)", n)        # 文／環境資訊中心 特約記者 某某
+    if m:
+        label, n = m.groups()
+    first = n.split()[0] if " " in n else ""
+    if first and not _is_name(n) and _is_name(first) and not re.search(r"[A-Za-z]", first):
+        n = first                                                  # 某某 某某協會理事長
+    return label, n
+
+
+def read_byline(line):
+    """One byline line -> [(label, name as written)], or None when no part of it has a byline label with something after it
+    (a bare 審校： is a blank to fill in). Parts without a label (環境資訊中心綜合外電, 轉載自……) are left out; so are the outlet
+    after a slash and a link. Whether a name reads as one is byline_plan's call."""
+    parts, signed = BYLINE_CUT.split(line.strip()), []
+    for part in parts:
+        m = ROLE_FIRST.fullmatch(part)
+        if m:
+            label, names = m.groups()
+        elif len(parts) > 1 and (m := ROLE_LAST.fullmatch(part)):
+            names, label = m.groups()
+        else:
+            continue
+        names = re.split(r"\s*[／/]\s*", re.sub(r"https?://\S*", "", names))[0]      # 某某／環境資訊中心 報導
+        signed += [p for p in (_person(label, x) for x in re.split(r"\s*[、,]\s*", _NOTE.sub("", names))) if p[1]]
+    return signed or None
+
+
+def _opening(dtab, tab_title):
+    """The top of a tab (its first 25 paragraphs, up to the first image): (the first byline line there or None, whether the tab is a
+    column: its title or a template heading says 專欄)."""
+    line, column, n = None, "專欄" in tab_title, 0
+    for el in dtab["body"]["content"]:
+        par = el.get("paragraph")
+        if par is None:
+            continue
+        if n >= 25 or any(k == "img" for k, _, _ in _pieces(par)):
+            break
+        for text in filter(None, (x.strip() for x in _text(par).split("\v"))):
+            n += 1
+            column = column or bool(COLUMN_HEAD.match(text))
+            if line is None and len(text) <= 120 and read_byline(text):
+                line = text
+    return line, column
+
+
+def byline_plan(chain, doc_name, line=None, column=False):
+    """chain: folder names from the submission folder's child down to the document's parent; line: the byline at the top of the
+    tab; column: the tab says it is a column. Returns None (touch nothing) or {"section", "categories", "people": [(field, name)],
+    "notes", "warnings"}, plus "line" when every name on the byline line was read into a field, so the line may leave the body. A
+    byline in the body goes first; outside the international desk one that does not name the folder's person attaches no author,
+    and says so in warnings. Without a byline in the body the folder's person is used, as before."""
     row = TOP_FOLDERS.get(chain[0]) if chain else None
     if not row:
         return None
     section, cats, field = row
-    plan = {"section": section, "categories": list(cats), "field": None, "person": None, "notes": []}
+    plan = {"section": section, "categories": list(cats), "people": [], "notes": [], "warnings": []}
+    name = None
     if chain[0] == "1_台灣新聞":
         if len(chain) > 1 and chain[1] in TW_DOC_FOLDERS:
             field, name = TW_DOC_FOLDERS[chain[1]], _clean(doc_name)
         elif len(chain) > 1 and _NOTE.sub("", chain[1]).strip().endswith("交稿區"):
             field, name = "reporters", _clean(chain[1])
-        else:
-            return plan
     elif chain[0] == "4_專欄" and "專欄" in doc_name:
         plan["categories"] = [c for c in [_clean(doc_name.split("專欄")[0])] if c]
-        return plan
-    elif not field:                          # e.g. 5_副刊: the section only, the editor picks the rest
-        return plan
-    else:
+    elif column and chain[0] == "2_國際新聞":     # a column kept in an international-desk document, which is its editor's: not 編譯, not that person
+        plan["section"], plan["categories"] = "專欄", []
+        plan["notes"].append("分頁標了專欄，大分類掛專欄，專欄名稱（中分類）請到後台選")
+    elif field:                                   # e.g. 5_副刊 has none: the section only, the editor picks the rest
         name = _clean(doc_name)
-    if re.fullmatch(r"[^\W_]+", name):
-        plan["field"], plan["person"] = field, name
-    else:
+    if name and not re.fullmatch(r"[^\W_]+", name):
         plan["notes"].append("「%s」看起來不是單一人名，沒有挑作者" % doc_name)
+        name = None
+    written = (read_byline(line) if line else None) or []
+    signed = [(label, who) for label, who in written if who != "某某"]        # the template's stand-in: nobody signed yet
+    names = [who for label, who in signed if BODY_ROLES[label] != "sources"]      # a source is an outlet, not who signed
+    own = bool(name) and any(w.endswith(name) for w in names)
+    if names and name and not own and chain[0] != "2_國際新聞":     # an international-desk document gathers other people's translations
+        plan["warnings"].append("內文開頭署名「%s」，跟交稿區的「%s」對不上，沒有掛作者，請到後台確認" % (line, name))
+        return plan
+    people, notes = [], ["內文署名還是模板的「某某」，沒有用"] if len(signed) < len(written) else []
+    for label, who in signed:
+        f = BODY_ROLES[label]
+        if not (_is_name(who) or f == "sources" and len(who) <= 30 and not SENTENCE.search(who)):    # an outlet's name may be long
+            notes.append("內文署名「%s」看不出人名，沒有掛" % who[:20])
+            continue
+        if f == "文":       # in the folder person's own byline 文 keeps the folder's 記者 or 特約記者; an in-house report is a reporter's
+            f = field if own and field in ("reporters", "stringers", "writers") else "reporters" if line.rstrip().endswith("報導") else "writers"
+        if f:
+            people.append((f, who))
+        else:
+            notes.append("「%s：%s」後台沒有對應的作者欄位，沒有掛" % (label, who))
+    plan["people"] = list(dict.fromkeys(people)) if names or not name else [(field, name)] + people   # nobody signed: the folder's person
+    plan["notes"] += notes
+    if names and people and not notes:            # the authors come from the line alone: once they are attached it may leave the body
+        plan["line"] = line
     return plan
 
 
@@ -449,15 +539,29 @@ def _hidden(dtab):
 
 
 def _flag(parsed, dtab):
-    """What does not depend on the layout: notes on hidden text and on file names the reporter wrote that hold more than a name, and
-    the watermark markers (spec 025), taken out here so every later step sees clean captions and body."""
+    """What does not depend on the layout: notes on hidden text and on file names the reporter wrote that hold more than a name,
+    the byline at the top of the tab and whether it is a column (spec 019), and the watermark markers (spec 025), taken out here so
+    every later step sees clean captions and body."""
     parsed["warnings"] += _hidden(dtab)
+    parsed["byline_line"], parsed["column"] = _opening(dtab, parsed["tab_title"])
     default = gdoc_originals._default_re(parsed["tab_title"])
     for k, p in enumerate(parsed["pairs"]):
         name = p.get("name") or ""
         if SENTENCE.search(name) and not default.match(name):
             parsed["warnings"].append("第 %d 張圖的檔名夾了句子或網址，照用，請確認：「%s」" % (k + 1, name.replace("\v", " ")[:30]))
-    return sd.extract_watermark(parsed)
+    return sd.extract_watermark(parsed, _alt_marks(parsed["pairs"], dtab.get("inlineObjects", {})))
+
+
+def _alt_marks(pairs, objects):
+    """spec 031: the pictures whose alt text (the embedded object's description, then its title) is a watermark marker, as
+    {object id: what `sd.wm_alt` returned}. The alt text is not written to the draft, so the marker needs no removing."""
+    out = {}
+    for p in pairs:
+        obj = objects.get(p.get("media"), {}).get("inlineObjectProperties", {}).get("embeddedObject", {})
+        a = sd.wm_alt(obj.get("description")) or sd.wm_alt(obj.get("title"))
+        if a:
+            out[p["media"]] = a
+    return out
 
 
 def _det(text, spans):
@@ -1319,7 +1423,9 @@ def submit(url, dry_run=False, doc_images=False):
             originals = gdoc_originals.swap(parsed, {"Authorization": "Bearer " + os.environ["GDOC_ACCESS_TOKEN"]},
                                             scopes, REPORT_FOLDER)         # spec 016, the wider root of spec 021
     gdoc_originals.name_defaults(parsed)               # images without a written file name get the original's name or the caption's credit
-    parsed["byline_plan"] = byline_plan(*where)        # spec 019
+    plan = parsed["byline_plan"] = byline_plan(*where, parsed["byline_line"], parsed["column"])     # spec 019
+    if plan:
+        parsed["warnings"] += plan.pop("warnings")
     out = sd.submit_parsed(parsed, report, dry_run)    # on a real run it replaces warnings / todo wholesale, so they are merged here
     out["originals"] = originals
     out["warnings"] = parsed["warnings"] + out["warnings"]

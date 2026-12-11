@@ -32,7 +32,7 @@ from xml.etree import ElementTree as ET
 import style_check
 
 # The submit binary's version: this is what latest.json on einfo-dist states, and the shell compares against it. The shell's version is the manifest's version; the two are separate
-VERSION = "0.18.0"
+VERSION = "0.19.1"
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
@@ -325,34 +325,131 @@ def cut_workspace(parsed):
 
 # spec 025: a watermark goes on only what the editor marks. The marker is part of the manuscript, so it is taken out before anything
 # else reads the caption or the body (file names, the draft, style reminders)
-WM_PICTURE = re.compile(r"\s*[（(]\s*加浮水印\s*[）)]")   # inside a picture's caption, spaces inside the brackets allowed
-WM_ALL = "全文圖片加浮水印"                              # a line of its own in the body, above the writer's workspace
-WM_WORD = "加浮水印"
+# spec 031: recognising the marker comes first, since a marker the tool misses means a picture published without its watermark:
+#   - caption and alt text: any 浮水印 (or "watermark", any case) is a marker, in brackets or not, with or without a verb before it:
+#     「攝影：王小明（加浮水印）」「攝影：王小明 加浮水印」「（浮水印）」「（左下浮水印）」「打浮水印，左」
+#     except where the words right around it negate it or describe the original (已有、已加、去除、去、無、沒有、不要、不加、已移除 ...)
+#   - body line: a line of nothing but marker words with 浮水印 and 全文、全部、所有、每張 ...: 全部加浮水印, 本文照片請一律壓浮水印，左
+#     (a whole line leaves the body, so a sentence that also says other things stays text and shows in the warnings)
+#   Words inside 「」 or 『』 never count. 左 or 右 counts only inside the marker's own words, so 「左邊是河」 elsewhere in a caption does not
+#   move the logo; without one, bottom-right
+WM_WORD = "浮水印"
+_WM_KEY = r"(?:浮水印|watermark)"
+_WM_FILL = re.compile(r"每一張|每張|全文|全篇|全部|所有|本文|這篇|文章|文中|文內|圖片|照片|相片|這張|此圖|圖|請|麻煩|記得|幫忙|一律|統一|需要|要"
+                      r"|加上|加|放上|放|打上|打|壓上|壓|標上|上|都|皆|的|裡|內|中|" + _WM_KEY + r"|[左右]下?角?"
+                      r"|[\s，,、；;：:。．.！!（）()＃#]", re.I)        # what a marker may consist of; anything left over makes it a sentence
+_WM_SCOPE = re.compile(r"全文|全篇|全部|所有|每一?張|本文|這篇|一律|統一")
+# right before the marker's words: 已有、沒有、原本就有、不（要）、已（加）、去除、拿掉、加過 ... Only the last character counts, so a
+# photographer's name just before (「攝影：林無忌加浮水印」) does not hide the marker
+_WM_NEG = re.compile(r"[不沒没無无別别勿免已有去除移刪删掉消擦過含]$")
+_WM_NEG_AFTER = re.compile(r"^(?:已|移除|去除|除|拿掉|刪|删|不要|不用|免)")                  # right after: 「浮水印已移除」
+_WM_PHRASE = re.compile(r"[\s，,、；;]*(?P<core>(?:(?P<pre>[左右])下?角?)?(?:請|麻煩)?(?:需要|要)?(?:加上?|放上?|打上?|壓上?|標上?|上)?" + _WM_KEY +
+                        r"(?:[\s，,、；;]*(?P<side>[左右])下?角?(?![^\s，,。、；;.！!）)]))?)", re.I)
+_WM_BRACKET = re.compile(r"\s*[（(]([^（）()]*)[）)]")
+_WM_QUOTE = re.compile(r"「[^」]*」|『[^』]*』|“[^”]*”")
+_WM_CLAUSE = re.compile(r"[\s，,。、；;.！!：:（）()「」『』】]")
 
 
-def extract_watermark(parsed):
-    """Take the watermark markers out of a parsed manuscript: a caption containing 「（加浮水印）」 marks that picture, a body line
-    「全文圖片加浮水印」 marks every picture. Each marked pair gets "watermark": True; the markers are removed from the captions (a caption
-    left empty goes, and the caption's styles and links shift with the text) and the line from the body, with items, spans and the pairs' idx
-    shifted as `_without` does. A line below the first working-area heading (備用標, 刪掉的段落 ...) is left alone: that part never reaches
-    the draft, so it must not decide what happens to it. `parsed` itself is never changed, and without a marker it comes back as it was."""
+def _wm_side(words):
+    m = re.search(r"[左右]", words)
+    return m and m.group()
+
+
+def _wm_caption(text):
+    """spec 031: the watermark markers in a caption, a caption line or an alt text, as [(start, end, corner or None, the words)] in order.
+    A bracket holding nothing but marker words goes whole (「（加浮水印，左）」); otherwise only the words around 浮水印 go and the rest of the
+    caption stays. A marker at the start also takes the separator after it, so 「加浮水印，左。攝影：某」 leaves 「攝影：某」."""
+    quotes = [m.span() for m in _WM_QUOTE.finditer(text)]
+    brackets = [(m.start(), m.end(), m.group(1)) for m in _WM_BRACKET.finditer(text)]
+    out = []
+    for m in _WM_PHRASE.finditer(text):
+        c = m.start("core")
+        before = _WM_CLAUSE.split(text[max(0, c - 4):c])[-1]
+        if _WM_NEG.search(before) or _WM_NEG_AFTER.match(text[m.end():]) or any(a <= c < b for a, b in quotes):
+            continue
+        s, e, side, words = m.start(), m.end(), m.group("pre") or m.group("side"), m.group("core")
+        box = next(((a, b, inner) for a, b, inner in brackets if a <= c < b), None)
+        if box and not _WM_FILL.sub("", box[2]):
+            s, e, side, words = box[0], box[1], _wm_side(box[2]), text[box[0]:box[1]].strip()
+        if not any(s < b and a < e for a, b, *_ in out):
+            out.append((s, e, side, words))
+    fixed = []
+    for s, e, side, words in sorted(out):
+        if not re.sub(r"^【(?:圖說|圖片)】", "", text[:s]).strip():
+            e += len(re.match(r"[\s，,、；;。．.]*", text[e:]).group())
+        fixed.append((s, e, side, words))
+    return fixed
+
+
+def _wm_line(text):
+    """spec 031: a body line as the whole-article marker: False, or its corner (左, 右 or None)."""
+    b = _bare(text)
+    return _wm_side(b) if re.search(_WM_KEY, b, re.I) and _WM_SCOPE.search(b) and not _WM_FILL.sub("", b) else False
+
+
+def wm_alt(text):
+    """spec 031: a picture's alt text as a marker: None, or (corner or None, the alt text). Same rule as a caption, and the corner likewise
+    comes only from the marker's own words, so 「左下角有人，加浮水印」 stays bottom-right."""
+    marks = _wm_caption(text or "")
+    return (next((s for _, _, s, _ in marks if s), None), text.strip()) if marks else None
+
+
+def extract_watermark(parsed, alt=None):
+    """Take the watermark markers out of a parsed manuscript (shapes above): a marker in a picture's caption or file name (「【圖片】IMG_3989
+    請上浮水印」, a way colleagues write it) marks that picture, a body line marks every picture, and `alt` ({media id: what `wm_alt` returned},
+    from the pictures' alt text) marks the pictures it names. Each marked pair gets "watermark": True, "watermark_from" listing every marker
+    that applied with its source and words (圖說「…」, 檔名「…」, 替代文字「…」, 全文「…」), and "watermark_left": True when the marker asks for
+    the bottom-left corner (spec 031: the caption's or file name's 左／右 decides, else the alt text's, else the body line's, else
+    bottom-right). Alt text never reaches the draft, so nothing is taken out of it. The markers are removed from the captions (a caption left
+    empty goes, and the caption's styles and links shift with the text), from the file names and their 【圖片】 lines (a name that was only the
+    marker keeps it, since the file needs a name, and the report shows why) and the line from the body, with items, spans
+    and the pairs' idx shifted as `_without` does. A line below the first working-area heading (備用標, 刪掉的段落 ...) is left alone: that part
+    never reaches the draft, so it must not decide what happens to it. `parsed` itself is never changed, and without a marker it comes back as
+    it was."""
     items, spans, pairs = parsed["items"], parsed.get("spans") or {}, parsed.get("pairs", [])
     end = next((i for i, (k, t) in enumerate(items) if _workspace(k, t)), len(items))
-    every = {i for i, (k, t) in enumerate(items) if i < end and k in ("p", "h2", "h3", "h4", "list") and _bare(t) == WM_ALL}
-    if not every and not any(WM_PICTURE.search(p["caption"]) for p in pairs):
+    lines = {i: _wm_line(t) for i, (k, t) in enumerate(items) if i < end and k in ("p", "h2", "h3", "h4", "list")}
+    every = {i: s for i, s in lines.items() if s is not False}
+    alt = {m: a for m, a in (alt or {}).items() if m is not None and a}
+    own = [_wm_caption(p["caption"]) for p in pairs]
+    named = [_wm_caption(p.get("name") or "") for p in pairs]
+    if not every and not any(own) and not any(named) and not any(p.get("media") in alt for p in pairs):
         return parsed
+    all_side = next((s for s in every.values() if s), None)          # the first line that names a corner
+    all_from = ["全文「%s」" % _bare(items[i][1]) for i in every]
     items, spans, gone, out = list(items), dict(spans), set(every), []
-    for p in pairs:
-        marked = bool(WM_PICTURE.search(p["caption"]))
-        q = dict(p, watermark=marked or bool(every))
-        if marked:
-            q["caption"] = WM_PICTURE.sub("", p["caption"]).strip()
+    for p, marks, nmarks in zip(pairs, own, named):
+        a = alt.get(p.get("media")) if p.get("media") is not None else None
+        q = dict(p, watermark=bool(marks or nmarks or a or every))
+        if q["watermark"]:
+            q["watermark_from"] = (["圖說「%s」" % w for _, _, _, w in marks] + ["檔名「%s」" % w for _, _, _, w in nmarks]
+                                   + (["替代文字「%s」" % a[1]] if a else []) + all_from)
+            if (next((s for _, _, s, _ in marks + nmarks if s), None) or (a and a[0]) or all_side) == "左":
+                q["watermark_left"] = True
+        name = p.get("name") or ""
+        for s, e, _, _ in reversed(nmarks):
+            name = name[:s] + name[e:]
+        if nmarks and name.strip():
+            q["name"] = name.strip()
+            at = p["idx"]
+            if at < len(items) and items[at][1].startswith("【圖片】"):
+                text, sp = items[at][1], list(spans.get(at, []))
+                for s, e, _, _ in reversed(_wm_caption(text)):
+                    text, sp = _cut(text, sp, s, e, [])
+                items[at] = (items[at][0], text.rstrip())
+                if sp:
+                    spans[at] = sp
+        if marks:
+            cap = p["caption"]
+            for s, e, _, _ in reversed(marks):
+                cap = cap[:s] + cap[e:]
+            q["caption"] = cap.strip()
             at = p["idx"] + 1                         # the caption's own line, when the pair has one
             if at < len(items) and items[at][1].startswith("【圖說】"):
                 if q["caption"]:
                     text, sp = items[at][1], list(spans.get(at, []))
-                    for m in reversed(list(WM_PICTURE.finditer(text))):
-                        text, sp = _cut(text, sp, m.start(), m.end(), [])
+                    for s, e, _, _ in reversed(_wm_caption(text)):
+                        text, sp = _cut(text, sp, s, e, [])
                     items[at] = (items[at][0], text)
                     if sp:
                         spans[at] = sp
@@ -363,10 +460,13 @@ def extract_watermark(parsed):
 
 
 def _watermark_left(items):
-    """A note for every body line that still says 「加浮水印」 after the markers were taken out: a marker mistyped (a full stop after the
-    line, 「浮水印」 alone ...) would otherwise be published as text without anyone noticing."""
-    return ["內文裡還有「%s」，工具認得的標記只有圖說裡的「（加浮水印）」和單獨一行的「全文圖片加浮水印」，這段會照原文進草稿，請核對：「%s」"
-            % (WM_WORD, t.replace("\v", " ")[:24]) for k, t in items if WM_WORD in t and k != "table"]
+    """A note for body lines that still say 浮水印 after the markers were taken out: a marker mistyped (other words after the line ...) would
+    otherwise be published as text without anyone noticing, and a sentence taken for not-a-marker shows here. At most three, then a count, so an
+    article about watermarks is not buried in notes."""
+    hits = [t for k, t in items if WM_WORD in t and k != "table"]
+    out = ["內文裡還有「%s」，沒有當成標記（圖說寫「（加浮水印）」、內文單獨一行「全文圖片加浮水印」才算），這段會照原文進草稿，請核對：「%s」"
+           % (WM_WORD, t.replace("\v", " ")[:24]) for t in hits[:3]]
+    return out + (["另有 %d 段提到「%s」，同上，請核對" % (len(hits) - 3, WM_WORD)] if len(hits) > 3 else [])
 
 
 def split_citations(parsed):
@@ -854,9 +954,10 @@ def resolve_photos(parsed, gql, headers=None):
     ph = {"off": None}                     # spec 024: why the site cannot be asked by pHash, once it said so
 
     class _Zip:                            # one ZipFile object is not safe to read from several threads at once
-        def __init__(self, mark=False):
-            # spec 025: with mark the bytes come back with the watermark on; `state` is None (not asked), True (on) or the reason it could not be put on
-            self.mark, self.state, self.kept = mark, None, {}
+        def __init__(self, mark=False, left=False):
+            # spec 025: with mark the bytes come back with the watermark on (bottom-left with left, spec 031); `state` is None (not asked),
+            # True (on) or the reason it could not be put on
+            self.mark, self.left, self.state, self.kept = mark, left, None, {}
 
         def read(self, media):
             if media in self.kept:             # the same bytes for the pHash look-up and the upload, without reading the file again
@@ -866,7 +967,7 @@ def resolve_photos(parsed, gql, headers=None):
             if not self.mark:
                 return data
             try:                               # one decode says whether the logo is already there and, if not, puts it on
-                self.kept[media], self.state = watermark.process(data)
+                self.kept[media], self.state = watermark.process(data, self.left)
             except Exception as e:             # the file goes up as it is; a file that is no image is refused by the upload as before
                 self.kept[media], self.state = data, (str(e) or type(e).__name__)[:80]
             return self.kept[media]
@@ -877,7 +978,7 @@ def resolve_photos(parsed, gql, headers=None):
             if stop.is_set():
                 break
             pair = pairs[k]
-            z = _Zip(pair.get("watermark"))
+            z = _Zip(pair.get("watermark"), pair.get("watermark_left"))
             try:
                 photo = _find_photo(gql, pair["name"])
                 action, note, same = "既有", None, None
@@ -956,7 +1057,9 @@ def resolve_photos(parsed, gql, headers=None):
         actions.append({"name": pair["name"], "photo_id": photo["id"], "action": action,
                         **({"shrunk": note} if note else {}), **({"same": same} if same else {}),
                         **({"watermark": True} if pair.get("watermark") and wm is True and action != "既有" else {}),
-                        **({"watermark_existing": True} if pair.get("watermark") and wm == watermark.ALREADY and action != "既有" else {})})
+                        **({"watermark_left": True} if pair.get("watermark_left") and wm is True and action != "既有" else {}),
+                        **({"watermark_existing": True} if pair.get("watermark") and wm == watermark.ALREADY and action != "既有" else {}),
+                        **({"watermark_from": pair["watermark_from"]} if pair.get("watermark_from") else {})})   # spec 031: which words marked it, so a misread shows
     if ph["off"]:
         warnings.append(ph["off"])
     return photos, actions, warnings
@@ -1199,44 +1302,70 @@ def _selfcheck_tags():
     run()
 
 
-def attach_byline(q, post_id, plan, cms, dry_run=False):
-    """spec 019: connect the draft's section, categories and one author field from the folder plan. Existing records only, `connect` only;
-    never raises, because the draft already exists. A dry run sends nothing and lists what would be attached."""
+def find_authors(q, people):
+    """spec 019: the CMS authors whose names end with any of these names, in one query (each one costs seconds on the test site).
+    A full page may have cut a namesake off, so then each name is asked on its own and one hit still means one author."""
+    ask = "query($w: AuthorWhereInput!){ authors(where: $w, take: 50){ id name } }"
+    names = list(dict.fromkeys(n for _, n in people))
+    rows = q(ask, {"w": {"OR": [{"name": {"endsWith": n}} for n in names]}})["authors"]
+    if len(rows) == 50:
+        rows = list({r["id"]: r for n in names for r in q(ask, {"w": {"name": {"endsWith": n}}})["authors"]}.values())
+    return rows
+
+
+def _byline_at_top(parsed):
+    """spec 019 §9: the index of the body's first paragraph (headings before it, such as spare titles, do not count) when it is the
+    byline line the authors were read from, else None."""
+    line = (parsed.get("byline_plan") or {}).get("line")
+    first = next((i for i, (k, t) in enumerate(parsed["items"]) if k == "p" and t.strip()), None)
+    if line and first is not None and parsed["items"][first][1].strip() == line:
+        return first
+    return None
+
+
+def attach_byline(q, post_id, plan, cms, dry_run=False, rows=None):
+    """spec 019: connect the draft's section, categories and the plan's authors, each to its field. Existing records only, `connect`
+    only; never raises, because the draft already exists. A dry run sends nothing and lists what would be attached. An author the CMS
+    does not have exactly once is listed in skipped, and once more under "todo" for the editor's list. rows: find_authors' answer,
+    when the caller already asked."""
     from submit_gdoc import BYLINE_LABEL
-    who = "名字以「%s」結尾的作者" % plan["person"] if plan["person"] else None
     if dry_run:
         lines = ["大分類：" + plan["section"]] + ["中分類：" + c for c in plan["categories"]]
-        lines += [BYLINE_LABEL[plan["field"]] + "：" + who] * bool(who)
+        lines += ["%s：名字以「%s」結尾的作者" % (BYLINE_LABEL[f], n) for f, n in plan["people"]]
         return {"planned": lines + plan["notes"] + ["正式上稿時才對到後台"]}
     out = {"attached": [], "skipped": list(plan["notes"])}
-    data = {}
+    data, missing = {}, []
 
-    def find(kind, label, name, op):
-        rows = q("query($n: String!){ %s(where: { name: { %s: $n } }, take: 10){ id name } }" % (kind, op), {"n": name})[kind]
+    def find(kind, label, name):
+        rows = q("query($n: String!){ %s(where: { name: { equals: $n } }, take: 10){ id name } }" % kind, {"n": name})[kind]
         if len(rows) == 1:
             return rows[0]
-        if rows:
-            out["skipped"].append(label % name + ("有 %d 位，沒有接" if kind == "authors" else "有 %d 筆，沒有接") % len(rows))
-        else:
-            out["skipped"].append("找不到" + (label % name))
+        out["skipped"].append(label % name + "有 %d 筆，沒有接" % len(rows) if rows else "找不到" + label % name)
     try:
         lines = []
-        sec = find("sections", "大分類「%s」", plan["section"], "equals")
+        sec = find("sections", "大分類「%s」", plan["section"])
         if sec:
             data["section"] = {"connect": {"id": sec["id"]}}
             lines.append("大分類：" + sec["name"])
-        cats = [c for c in (find("categories", "中分類「%s」", n, "equals") for n in plan["categories"]) if c]
+        cats = [c for c in (find("categories", "中分類「%s」", n) for n in plan["categories"]) if c]
         if cats:
             data["categories"] = {"connect": [{"id": c["id"]} for c in cats]}
             lines += ["中分類：" + c["name"] for c in cats]
-        if who:
-            au = find("authors", "名字以「%s」結尾的作者", plan["person"], "endsWith")
-            if au:
-                data[plan["field"]] = {"connect": [{"id": au["id"]}]}
-                lines.append(BYLINE_LABEL[plan["field"]] + "：" + au["name"])
+        if plan["people"]:
+            rows = find_authors(q, plan["people"]) if rows is None else rows
+            for f, n in plan["people"]:
+                hit = [r for r in rows if r["name"].endswith(n)]
+                if len(hit) == 1:
+                    data.setdefault(f, {"connect": []})["connect"].append({"id": hit[0]["id"]})
+                    lines.append(BYLINE_LABEL[f] + "：" + hit[0]["name"])
+                else:
+                    out["skipped"].append("名字以「%s」結尾的作者有 %d 位，沒有接" % (n, len(hit)) if hit else "找不到名字以「%s」結尾的作者" % n)
+                    missing.append("%s %s" % (BYLINE_LABEL[f], n))
         if data:
             cms.connect_byline(post_id, data, q)
             out["attached"] = lines
+        if missing:
+            out["todo"] = ["作者沒掛上（後台找不到或同名不只一位），請到後台確認：" + "、".join(missing)]
     except Exception as e:
         out["attached"] = []
         out["skipped"].append("掛分類與作者失敗：%s" % _short_err(e))
@@ -1339,13 +1468,19 @@ def submit_parsed(parsed, report, dry_run=False):
         report["blocks"] = dict(Counter(b["type"] for b in content["blocks"]))
         report["images"] = [{"name": p["name"], "media": p["media"],
                              "credit": any(c in p["caption"] for c in CREDIT),
-                             **({"watermark": True} if p.get("watermark") and p["media"] is not None else {})}     # a picture with no file is a placeholder: nothing to mark
+                             **({"watermark": True} if p.get("watermark") and p["media"] is not None else {}),     # a picture with no file is a placeholder: nothing to mark
+                             **({"watermark_left": True} if p.get("watermark_left") and p["media"] is not None else {}),
+                             **({"watermark_from": p["watermark_from"]} if p.get("watermark_from") and p["media"] is not None else {})}
                             for p in parsed["pairs"]]
         if any(p.get("watermark") for p in parsed["pairs"]):      # spec 025: what a real run would mark
-            report["watermark"] = [p["name"] for p in parsed["pairs"] if p.get("watermark") and p["media"] is not None]
+            report["watermark"] = [i["name"] for i in report["images"] if i.get("watermark")]
+            if any(i.get("watermark_left") for i in report["images"]):     # spec 031: the ones bottom-left; the others are bottom-right
+                report["watermark_left"] = [i["name"] for i in report["images"] if i.get("watermark_left")]
         report["dry_run"] = True
         if parsed.get("byline_plan"):
             report["byline"] = attach_byline(None, None, parsed["byline_plan"], None, dry_run=True)
+            if _byline_at_top(parsed) is not None:      # spec 019 §9: what a real run does with the line
+                report["byline"]["planned"].insert(-1, "內文第一段的署名「%s」：作者都掛上時從內文拿掉" % parsed["byline_plan"]["line"])
         return report
 
     _load_env()                        # the plain CLI must work too, so read the local .env itself (values are not printed)
@@ -1361,6 +1496,15 @@ def submit_parsed(parsed, report, dry_run=False):
             "拒絕寫入：endpoint 看起來是正式站（%s）。確認要對正式站上稿再跑 "
             "`python einfo_submit.py <檔> --prod`，或在環境設 EINFO_ALLOW_PROD=1。" % cms.GQL)
     headers = cms.auth_headers()           # read once; every upload thread shares it instead of rereading the cookie
+    top, rows, removed = _byline_at_top(parsed), None, None
+    if top is not None:                    # spec 019 §9: the byline line leaves the body only when every name on it has one author
+        try:
+            rows = find_authors(gql, parsed["byline_plan"]["people"])
+        except Exception:
+            pass                           # the line stays; attach_byline asks again and reports what went wrong
+        if rows is not None and all(sum(r["name"].endswith(n) for r in rows) == 1 for _, n in parsed["byline_plan"]["people"]):
+            removed = parsed["byline_plan"]["line"]
+            parsed = _without(parsed, {top}, parsed["items"], parsed.get("spans") or {})
     photos, actions, warnings = resolve_photos(parsed, cms.gql_with(headers), headers)
     hero, hero_todo = resolve_hero(parsed, gql)
     if not hero and not hero_todo:     # a Google Doc has no leading block, so the hero image always has to be set by a person
@@ -1387,6 +1531,8 @@ def submit_parsed(parsed, report, dry_run=False):
     report["images"] = actions
     if any(p.get("watermark") for p in parsed["pairs"]):          # spec 025: the pictures that really carry the watermark
         report["watermark"] = [a["name"] for a in actions if a.get("watermark")]
+        if any(a.get("watermark_left") for a in actions):         # spec 031: the ones bottom-left; the others are bottom-right
+            report["watermark_left"] = [a["name"] for a in actions if a.get("watermark_left")]
         if any(a.get("watermark_existing") for a in actions):     # marked, but the picture already carries the logo: left as it is, for the editor to check
             report["watermark_existing"] = [a["name"] for a in actions if a.get("watermark_existing")]
     # Check only newly uploaded images: existing ones were matched earlier
@@ -1397,24 +1543,29 @@ def submit_parsed(parsed, report, dry_run=False):
     # Related posts before the byline: they have a time budget and the byline has none, so they get the earlier clock
     report["related"] = attach_related(gql, created["id"], report["tags"]["attached"], cms)
     if parsed.get("byline_plan"):
-        report["byline"] = attach_byline(gql, created["id"], parsed["byline_plan"], cms)
+        report["byline"] = attach_byline(gql, created["id"], parsed["byline_plan"], cms, rows=rows)
+        if removed:
+            report["byline"]["removed"] = ["內文第一段的署名「%s」已從內文拿掉" % removed]
+            if not report["byline"]["attached"]:       # the connect failed after the line had left the body
+                report["byline"].setdefault("todo", []).append("作者沒掛上，內文拿掉的署名請貼回或到後台補作者：" + removed)
     report["warnings"] = warnings + cite_warn + _orphan_captions(content)
     done = _attached_fields(report)        # an empty field the tool filled is not left for the editor; a filled one stays, it may say more
     report["todo"] = hero_todo + [
         "%s：%s" % (k, v) if v else "%s（未填）" % k
         for k, v in ([(f.strip("【】"), parsed["meta"].get(f.strip("【】"), "")) for f in FIELDS]) if v or k not in done
-    ] + ([] if parsed.get("byline_plan") else ["section／categories（分類）"]) + ["publishTime 正式日期"]   # with a plan, byline says what is left
+    ] + (report.get("byline") or {}).pop("todo", []) + (
+        [] if parsed.get("byline_plan") else ["section／categories（分類）"]) + ["publishTime 正式日期"]   # with a plan, byline says what is left
     return report
 
 
 def _attached_fields(report):
-    """The template fields the tool filled on the draft: 標籤, 分類 (section or categories) and 記者 (any byline person)."""
+    """The template fields the tool filled on the draft: 標籤, 分類 (section or categories) and 記者 (any byline person, not an outlet)."""
     by = (report.get("byline") or {}).get("attached") or []
     cat = [x for x in by if x.startswith(("大分類", "中分類"))]
     done = {"標籤"} if (report.get("tags") or {}).get("attached") else set()
     if cat:
         done.add("分類")
-    if len(by) > len(cat):             # 記者, 特約記者, 編譯 or 文
+    if any(not x.startswith(("大分類", "中分類", "稿源")) for x in by):     # 記者, 特約記者, 編譯, 文 or 審校
         done.add("記者")
     return done
 
@@ -1423,7 +1574,7 @@ def _part_lines(report):
     """Tags, byline and related posts for the command-line report: attached, planned, skipped and why (the MCP host reads the JSON)."""
     t, b, r = (report.get(k) or {} for k in ("tags", "byline", "related"))
     lines = ["標籤：" + "、".join(t["attached"])] if t.get("attached") else []
-    lines += b.get("attached", []) + b.get("planned", []) + b.get("skipped", [])
+    lines += b.get("attached", []) + b.get("removed", []) + b.get("planned", []) + b.get("skipped", [])
     lines += ["相關文章：" + x for x in r.get("attached", [])] + ["相關文章（建議，沒接）：" + x for x in r.get("suggested", [])]
     return lines + ["%s：%s" % (k, p["note"]) for k, p in (("標籤", t), ("相關文章", r)) if p.get("note")]
 
@@ -1441,7 +1592,9 @@ def _print_report(report):
         for x in report["images"]:
             print("  - " + json.dumps(x, ensure_ascii=False))
     if "watermark" in report:
-        print("浮水印（%s）：%s" % ("預計加在" if report.get("dry_run") else "已加在", "、".join(report["watermark"]) or "沒有"))
+        left = set(report.get("watermark_left", []))
+        print("浮水印（%s）：%s" % ("預計加在" if report.get("dry_run") else "已加在",
+                                 "、".join("%s（%s下）" % (n, "左" if n in left else "右") for n in report["watermark"]) or "沒有"))
     if report.get("watermark_existing"):
         print("本來就有浮水印、沒再壓：" + "、".join(report["watermark_existing"]))
     if report.get("originals"):

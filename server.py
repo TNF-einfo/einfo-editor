@@ -1,6 +1,7 @@
 """e-info CMS (Keystone 6) MCP server.
 
-The only write is `submit_gdoc` (Google Doc -> draft), plus two read-only draft viewers. publish / delete are deliberately absent:
+The writes are `submit_gdoc` (Google Doc -> draft) and `weekly_newsletter` with create or post_ids (one weekly newsletter
+record, spec 027), plus read-only viewers and reports. publish / delete are deliberately absent:
 safety comes from "tool surface = permission surface", and the AI cannot call a tool that does not exist.
 Login borrows the browser's Google login (there is no password login): `cms_login` opens the login window,
 and the browser is looked up in the order Chrome, Edge, Firefox.
@@ -24,7 +25,7 @@ import cms
 mcp = FastMCP("einfo-cms")
 _ann = lambda name: ToolAnnotations(**cms.SPECS[name]["annotations"])   # read-only and destructive hints: the same source as the binary's tool list
 
-# --- tools (read-only + create drafts; no publish / delete) --------------------------
+# --- tools (read-only + create drafts + create a weekly newsletter; no publish / delete) ---
 @mcp.tool(annotations=_ann("cms_login"))
 def cms_login() -> str:
     """開【環資後台登入視窗】：CMS 改成 Google 登入後，上稿與看草稿都要先登入（登入一次約管一天）。
@@ -50,8 +51,8 @@ def get_post(id: str) -> dict:
     return cms.get_post(id)
 
 @mcp.tool(annotations=_ann("weekly_newsletter"), description=cms.SPECS["weekly_newsletter"]["description"])
-def weekly_newsletter(send_date: str | None = None) -> str:
-    return cms.weekly_newsletter(send_date)
+def weekly_newsletter(send_date: str | None = None, create: bool = False, post_ids: str | None = None) -> str:
+    return cms.weekly_newsletter(send_date, post_ids, create)
 
 
 @mcp.tool(annotations=_ann("proofread_post"), description=cms.SPECS["proofread_post"]["description"])

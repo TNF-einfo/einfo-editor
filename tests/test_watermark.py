@@ -35,11 +35,11 @@ def _jpg(im, q=90):
     return out.getvalue()
 
 
-def _corner_box(w, h):
-    """The box the logo should cover, from the same ratios (right and bottom margins are a fraction of the width)."""
+def _corner_box(w, h, left=False):
+    """The box the logo should cover, from the same ratios (side and bottom margins are a fraction of the width)."""
     lw = round(w * watermark.LOGO_W)
     lh = round(lw * 376 / 1818)
-    x1, y1 = w - round(w * watermark.MARGIN_R), h - round(w * watermark.MARGIN_B)
+    x1, y1 = (round(w * watermark.MARGIN_R) + lw) if left else w - round(w * watermark.MARGIN_R), h - round(w * watermark.MARGIN_B)
     return x1 - lw, y1 - lh, x1, y1
 
 
@@ -67,6 +67,16 @@ def _selfcheck_apply():
         and diff.getbbox()[3] <= y1 + 3, (diff.getbbox(), (x0, y0, x1, y1))
     assert abs((diff.getbbox()[2] - diff.getbbox()[0]) / 800 - watermark.LOGO_W) < 0.01, "logo width is 22.75% of the image width"
     assert b.convert("RGB").getpixel((5, 5)) == a.convert("RGB").getpixel((5, 5)), "outside the corner nothing changes"
+    # spec 031: bottom-left is the same logo, size and margins, mirrored in position only
+    c = Image.open(io.BytesIO(watermark.apply(src, left=True)))
+    box = ImageChops.difference(a.convert("RGB"), c.convert("RGB")).convert("L").point(lambda v: 255 if v > 40 else 0).getbbox()
+    x0, y0, x1, y1 = _corner_box(800, 600, left=True)
+    assert box and x0 - 3 <= box[0] and box[2] <= x1 + 3 and y0 - 3 <= box[1] and box[3] <= y1 + 3, (box, (x0, y0, x1, y1))
+    rbox = diff.getbbox()
+    assert abs(box[0] - (800 - rbox[2])) <= 3 and abs(box[2] - box[0] - (rbox[2] - rbox[0])) <= 2 and abs(box[3] - rbox[3]) <= 1, (box, rbox)
+    flat_l = ImageChops.difference(Image.open(io.BytesIO(watermark.apply(_img("JPEG", (4000, 100)), left=True))).convert("RGB"),
+                                   Image.new("RGB", (4000, 100), (30, 90, 60))).convert("L").point(lambda v: 255 if v > 60 else 0).getbbox()
+    assert flat_l and flat_l[0] < 2000 and flat_l[3] <= 100, flat_l
     # a rotated phone photo is turned upright first and no longer carries the orientation tag, so the logo lands where the viewer sees the corner
     ex = Image.Exif()
     ex[274] = 6
@@ -175,6 +185,22 @@ def _selfcheck_detect():
     assert watermark.process(marked) == (marked, watermark.ALREADY)
     out, state = watermark.process(plain)
     assert state is True and out != plain and watermark.detect(out)
+    # spec 031: a logo in the bottom-left corner is found too, whichever corner was asked for; the other corner alone does not count
+    for size in ((1200, 900), (800, 600), (4000, 3000)):
+        left = watermark.apply(_jpg(_photo(size)), left=True)
+        assert watermark.detect(left), size
+        assert watermark.process(left) == (left, watermark.ALREADY) and watermark.process(left, left=True) == (left, watermark.ALREADY), size
+    assert watermark.detect(watermark.apply(light, left=True)), "pale ground, bottom-left"
+    im = _photo().convert("RGBA")                                              # put on by hand on the left, not at our geometry
+    lg = logo.resize((round(1200 * 0.215), round(1200 * 0.215 * logo.height / logo.width)), Image.LANCZOS)
+    im.alpha_composite(lg, (round(1200 * 0.045), 900 - round(1200 * 0.035) - lg.height))
+    assert watermark.detect(_jpg(im.convert("RGB"))), "by hand, bottom-left"
+    s_left, s_right = watermark.score(watermark.apply(plain, left=True), left=True), watermark.score(watermark.apply(plain, left=True))
+    assert watermark._is_mark((s_left[0], [s_left[1]] * 4, s_left[2], s_left[3])) and s_right[0] < watermark.MIN_NCC, (s_left, s_right)
+    mirrored = Image.open(io.BytesIO(watermark.apply(plain))).transpose(Image.FLIP_LEFT_RIGHT)   # a mirrored logo is not ours
+    assert watermark.score(_jpg(mirrored), left=True)[0] < watermark.MIN_NCC
+    out, state = watermark.process(plain, left=True)
+    assert state is True and out == watermark.apply(plain, left=True)
 
 
 def _selfcheck_markers():
@@ -216,13 +242,34 @@ def _selfcheck_markers():
     left = M._watermark_left([("p", "正文。"), ("p", "全文圖片加浮水印。"), ("p", "【圖說】甲，浮水印加浮水印"), ("table", "[表格：請人工處理]")])
     assert len(left) == 2 and "全文圖片加浮水印。" in left[0], left
     assert not M._watermark_left(one["items"])
+    assert "watermark_left" not in str(one["pairs"]), "without 左 every mark is bottom-right"
+    # spec 031: 左 (or 左下, with or without a comma) after the words puts the logo bottom-left; the marker still leaves the caption
+    caps = ["甲（加浮水印，左）", "乙(加浮水印 左下)", "丙（ 加浮水印、右 ）", "丁（加浮水印）", "戊（加浮水印,左）"]
+    side = {"items": [x for i, c in enumerate(caps) for x in (("p", "【圖片】%d" % i), ("p", "【圖說】" + c))],
+            "pairs": [{"idx": 2 * i, "name": str(i), "caption": c, "media": "m%d" % i} for i, c in enumerate(caps)]}
+    got = extract_watermark(side)
+    assert [(p["watermark"], bool(p.get("watermark_left"))) for p in got["pairs"]] == [(True, True), (True, True), (True, False), (True, False), (True, True)], got["pairs"]
+    assert [p["caption"] for p in got["pairs"]] == ["甲", "乙", "丙", "丁", "戊"] and not M._watermark_left(got["items"]), got["items"]
+    # a body line with 左 sends every picture left; a picture's own 右 wins, a picture's plain marker follows the line
+    for line in ("全文圖片加浮水印，左", "全文圖片加浮水印（左）", "＃全文圖片加浮水印 左下："):
+        items4 = [("p", line), ("p", "【圖片】a"), ("p", "【圖說】甲（加浮水印，右）"), ("p", "【圖片】b"), ("p", "【圖說】乙（加浮水印）"), ("p", "【圖片】c")]
+        four = extract_watermark({"items": items4, "pairs": M._pair_images(items4, ["m1", "m2", "m3"])})
+        assert [(p["name"], bool(p.get("watermark_left"))) for p in four["pairs"]] == [("a", False), ("b", True), ("c", True)], (line, four["pairs"])
+        assert all(p["watermark"] for p in four["pairs"]) and four["items"][0] == ("p", "【圖片】a"), four["items"]
+    assert not extract_watermark({"items": [("p", "全文圖片加浮水印左邊"), ("p", "x")], "pairs": []}).get("pairs"), "other words after it are not a marker"
+    # a dry run reports which ones go bottom-left
+    p2 = {"title": "題", "meta": {}, "spans": {}, "body_media": [], "zip": None, "items": [("p", "正文。"), ("p", "【圖片】a"), ("p", "【圖片】b")],
+          "pairs": [{"idx": 1, "name": "a", "caption": "", "media": "m", "watermark": True, "watermark_left": True},
+                    {"idx": 2, "name": "b", "caption": "", "media": "n", "watermark": True}]}
+    rep2 = M.submit_parsed(p2, {"warnings": [], "todo": []}, dry_run=True)
+    assert rep2["watermark"] == ["a", "b"] and rep2["watermark_left"] == ["a"] and rep2["images"][0]["watermark_left"] and "watermark_left" not in rep2["images"][1], rep2
     # a dry run on that manuscript reports it, and lists only the marked pictures that have a file
     parsed = {"title": "題", "meta": {}, "spans": {}, "body_media": [], "zip": None,
               "items": [("p", "正文。"), ("p", "全文圖片加浮水印。"), ("p", "【圖片】a"), ("p", "【圖片】b")],
               "pairs": [{"idx": 2, "name": "a", "caption": "", "media": "m", "watermark": True},
                         {"idx": 3, "name": "b", "caption": "", "media": None, "watermark": True}]}
     rep = M.submit_parsed(parsed, {"warnings": [], "todo": []}, dry_run=True)
-    assert rep["watermark"] == ["a"] and [bool(i.get("watermark")) for i in rep["images"]] == [True, False], rep
+    assert rep["watermark"] == ["a"] and [bool(i.get("watermark")) for i in rep["images"]] == [True, False] and "watermark_left" not in rep, rep
     assert any("全文圖片加浮水印。" in w for w in rep["warnings"]), rep["warnings"]
 
 
@@ -261,6 +308,99 @@ def _selfcheck_parse():
         assert g["pairs"][0]["watermark"] and g["pairs"][0]["caption"] == "甲。攝影：某某", g["pairs"]
 
 
+def _selfcheck_loose():
+    """spec 031: looser wording for the markers, with sentences that only mention a watermark left as text, and the report's source per picture."""
+    def one(cap):
+        got = extract_watermark({"items": [("p", "【圖片】a"), ("p", "【圖說】" + cap)], "pairs": [{"idx": 0, "name": "a", "caption": cap, "media": "m"}]})
+        p = got["pairs"][0]
+        return (p.get("watermark", False), "左" if p.get("watermark_left") else "右", p["caption"], p.get("watermark_from")), got["items"]
+    for cap, side, rest, words in [("甲（浮水印）", "右", "甲", "（浮水印）"), ("甲（要浮水印）", "右", "甲", "（要浮水印）"),
+                                   ("甲(請加浮水印)乙", "右", "甲乙", "(請加浮水印)"), ("甲（左下浮水印）", "左", "甲", "（左下浮水印）"),
+                                   ("甲（加浮水印，右）", "右", "甲", "（加浮水印，右）"), ("甲。攝影：某，加浮水印", "右", "甲。攝影：某", "加浮水印"),
+                                   ("甲，要浮水印 攝影：某", "右", "甲 攝影：某", "要浮水印"), ("甲，放浮水印，左", "左", "甲", "放浮水印，左"),
+                                   ("甲，上浮水印。", "右", "甲。", "上浮水印"), ("甲，加浮水印左", "左", "甲", "加浮水印左"),
+                                   ("加浮水印，左。攝影：某", "左", "攝影：某", "加浮水印，左"), ("甲（某提供，加浮水印）", "右", "甲（某提供）", "加浮水印"),
+                                   # the way colleagues write it: the marker after the credit, with or without brackets or a verb
+                                   ("策展人在展覽現場。攝影：王小明（加浮水印）", "右", "策展人在展覽現場。攝影：王小明", "（加浮水印）"),
+                                   ("策展人在展覽現場。攝影：王小明 加浮水印", "右", "策展人在展覽現場。攝影：王小明", "加浮水印"),
+                                   ("策展人在展覽現場。攝影：王小明浮水印", "右", "策展人在展覽現場。攝影：王小明", "浮水印"),
+                                   ("攝影：林無忌加浮水印", "右", "攝影：林無忌", "加浮水印"), ("甲。攝影：某（Watermark）", "右", "甲。攝影：某", "（Watermark）"),
+                                   ("甲，打浮水印", "右", "甲", "打浮水印"), ("甲，壓浮水印 左下", "左", "甲", "壓浮水印 左下"),
+                                   ("左邊是河，右邊是堤。攝影：某（加浮水印）", "右", "左邊是河，右邊是堤。攝影：某", "（加浮水印）"),
+                                   ("甲，加浮水印左邊", "右", "甲左邊", "加浮水印"), ("甲（浮水印由某提供）", "右", "甲（由某提供）", "浮水印")]:
+        (wm, s, c, src), items = one(cap)
+        assert (wm, s, c, src) == (True, side, rest, ["圖說「%s」" % words]), (cap, wm, s, c, src)
+        assert items[1] == ("p", "【圖說】" + rest), (cap, items)
+    for cap in ("原圖已有浮水印", "去除浮水印", "去浮水印", "無浮水印", "沒有浮水印", "不要浮水印", "不要加浮水印", "不加浮水印", "別加浮水印", "已加浮水印",
+                "（原圖已有浮水印）", "（不要浮水印）", "浮水印已移除", "他寫了「加浮水印」三個字", "加過浮水印的版本"):
+        (wm, _, c, _), items = one(cap)
+        assert not wm and c == cap and items[1] == ("p", "【圖說】" + cap), (cap, wm, c)
+        assert M._watermark_left(items), "a caption that only mentions it is named in the warnings: " + cap
+    # a marker written on the file-name line, as colleagues do: it marks the picture and leaves the name and the 【圖片】 line
+    items = [("p", "【圖片】IMG_3989 請上浮水印"), ("p", "【圖說】甲。攝影：某"), ("p", "【圖片】加浮水印，左"), ("p", "【圖片】c")]
+    got = extract_watermark({"items": items, "pairs": M._pair_images(items, ["m1", "m2", "m3"])})
+    assert [(x["name"], x.get("watermark", False), bool(x.get("watermark_left")), x.get("watermark_from")) for x in got["pairs"]] == [
+        ("IMG_3989", True, False, ["檔名「請上浮水印」"]), ("加浮水印，左", True, True, ["檔名「加浮水印，左」"]), ("c", False, False, None)], got["pairs"]
+    assert [t for _, t in got["items"]] == ["【圖片】IMG_3989", "【圖說】甲。攝影：某", "【圖片】加浮水印，左", "【圖片】c"], got["items"]   # a name that was only the marker stays
+    # the body line: nothing but marker words, with a word for every picture
+    for line, side in (("全部加浮水印", None), ("所有圖片要浮水印，左", "左"), ("每張圖都加浮水印", None), ("全文圖片加浮水印。", None), ("＃全文照片加浮水印（右下）", "右"),
+                       ("本文照片請一律壓浮水印，左", "左"), ("所有圖片 watermark", None)):
+        items = [("p", "正文。"), ("p", line), ("p", "【圖片】a")]
+        got = extract_watermark({"items": items, "pairs": M._pair_images(items, ["m1"])})
+        assert got["items"] == [("p", "正文。"), ("p", "【圖片】a")] and got["pairs"][0]["watermark"], (line, got)
+        assert bool(got["pairs"][0].get("watermark_left")) == (side == "左") and got["pairs"][0]["watermark_from"] == ["全文「%s」" % M._bare(line)], (line, got["pairs"])
+    for line in ("所有照片都有浮水印", "全文圖片加浮水印左邊", "他說全文圖片加浮水印很好。", "全部不加浮水印", "加浮水印", "「全部加浮水印」"):
+        items = [("p", line), ("p", "【圖片】a")]
+        got = extract_watermark({"items": items, "pairs": M._pair_images(items, ["m1"])})
+        assert got["items"] == items and not got["pairs"][0].get("watermark"), (line, got)
+    # the warnings stop at three lines and count the rest
+    many = M._watermark_left([("p", "浮水印第%d段" % i) for i in range(5)])
+    assert len(many) == 4 and "另有 2 段" in many[-1], many
+    # alt text: the clause with 浮水印 decides, negation keeps it out
+    assert M.wm_alt("加浮水印") == (None, "加浮水印") and M.wm_alt("加浮水印，左")[0] == "左" and M.wm_alt("左下浮水印")[0] == "左"
+    assert M.wm_alt("左下角有人，加浮水印")[0] is None and M.wm_alt("浮水印 右")[0] == "右" and M.wm_alt("河口空拍，watermark")
+    assert not M.wm_alt("原圖已有浮水印") and not M.wm_alt("不加浮水印") and not M.wm_alt("河口的照片") and not M.wm_alt("") and not M.wm_alt(None)
+    # a dry run carries each picture's sources
+    rep = M.submit_parsed({"title": "題", "meta": {}, "spans": {}, "body_media": [], "zip": None, "items": [("p", "正文。"), ("p", "【圖片】a")],
+                           "pairs": [{"idx": 1, "name": "a", "caption": "", "media": "m", "watermark": True, "watermark_from": ["替代文字「加浮水印」"]}]},
+                          {"warnings": [], "todo": []}, dry_run=True)
+    assert rep["images"][0]["watermark_from"] == ["替代文字「加浮水印」"], rep["images"]
+
+
+def _selfcheck_alt():
+    """spec 031: a Google Doc picture's alt text (Docs API inlineObjects -> embeddedObject.description / title) marks it, and the order of the
+    three sources: the caption's corner, then the alt text's, then the body line's."""
+    import submit_gdoc
+    p = lambda t, img=None: {"paragraph": {"paragraphStyle": {"namedStyleType": "NORMAL_TEXT"},
+                                           "elements": ([{"textRun": {"content": t + "\n", "textStyle": {}}}] if t else []) +
+                                                       ([{"inlineObjectElement": {"inlineObjectId": img}}] if img else [])}}
+    obj = lambda **alt: {"inlineObjectProperties": {"embeddedObject": dict(alt, imageProperties={"contentUri": "https://x/y"})}}
+
+    def parse(objects, captions, extra=()):
+        content = [p("標題："), p("1.主標"), p("第一段。")] + list(extra)
+        for k, cap in zip(objects, captions):
+            content += [p("", img=k), p("【圖說】" + cap)]
+        tab = {"tabProperties": {"tabId": "t.a", "title": "替代"}, "documentTab": {"body": {"content": content}, "inlineObjects": objects}}
+        return submit_gdoc.parse_gdoc({"tabs": [tab]}, "t.a", "20261211")
+    g = parse({"k1": obj(description="加浮水印"), "k2": obj(title="加浮水印，左"), "k3": obj(description="浮水印", title="加浮水印，左"),
+               "k4": obj(description="加浮水印 左下"), "k5": obj(description="河口", title="空拍"), "k6": obj(description="原圖已有浮水印"), "k7": obj()},
+              ["攝影：某"] * 7)
+    got = [(x["media"], x.get("watermark", False), bool(x.get("watermark_left")), x.get("watermark_from")) for x in g["pairs"]]
+    assert got == [("k1", True, False, ["替代文字「加浮水印」"]), ("k2", True, True, ["替代文字「加浮水印，左」"]),
+                   ("k3", True, False, ["替代文字「浮水印」"]),                   # the description is read first; the title then does not count
+                   ("k4", True, True, ["替代文字「加浮水印 左下」"]), ("k5", False, False, None), ("k6", False, False, None), ("k7", False, False, None)], got
+    assert all(x["caption"] == "攝影：某" for x in g["pairs"]) and "浮水印" not in str(g["items"]), g["items"]
+    # the caption's corner beats the alt text's, the alt text's beats the line's; every source that applied is listed
+    g2 = parse({"k1": obj(description="加浮水印，左"), "k2": obj(description="加浮水印，左"), "k3": obj(description="加浮水印")},
+               ["攝影：某（加浮水印，右）", "攝影：某（加浮水印）", "攝影：某"], [p("全部加浮水印，左")])
+    got2 = [(bool(x.get("watermark_left")), x["watermark_from"]) for x in g2["pairs"]]
+    assert got2 == [(False, ["圖說「（加浮水印，右）」", "替代文字「加浮水印，左」", "全文「全部加浮水印，左」"]),
+                    (True, ["圖說「（加浮水印）」", "替代文字「加浮水印，左」", "全文「全部加浮水印，左」"]),
+                    (True, ["替代文字「加浮水印」", "全文「全部加浮水印，左」"])], got2
+    g3 = parse({"k1": obj(description="加浮水印，右")}, ["攝影：某"], [p("全文圖片加浮水印，左")])
+    assert not g3["pairs"][0].get("watermark_left"), "the alt text's 右 beats the line's 左"
+
+
 def _selfcheck_upload():
     """Only a marked picture gets other bytes, the pHash look-up sees the same bytes as the upload, and the report says what happened."""
     saved = (M._upload_photo, M._find_photo, M._same_photo)
@@ -287,11 +427,12 @@ def _selfcheck_upload():
     try:
         M._upload_photo, M._same_photo = upload, same
         M._find_photo = lambda gql, name: {"id": "OLD"} if name == "old" else None
-        watermark.process = lambda data: (looked.append(1), real_process(data))[1]
-        mk = lambda i, name, media, wm: {"idx": i, "name": name, "caption": "攝影：x", "media": media, **({"watermark": True} if wm else {})}
+        watermark.process = lambda data, left=False: (looked.append(1), real_process(data, left))[1]
+        mk = lambda i, name, media, wm: {"idx": i, "name": name, "caption": "攝影：x", "media": media, **({"watermark": True} if wm else {}),
+                                         **({"watermark_left": True} if wm == "left" else {})}
         parsed = {"pairs": [mk(0, "marked", "j1", True), mk(2, "plain", "j2", False), mk(4, "old", "j3", True), mk(6, "moving", "a1", True),
-                            mk(8, "had", "d1", True), mk(10, "reused", "r1", True)],
-                  "body_media": ["j1", "j2", "j3", "a1", "d1", "r1"], "zip": Zip()}
+                            mk(8, "had", "d1", True), mk(10, "reused", "r1", True), mk(12, "left", "j4", "left")],
+                  "body_media": ["j1", "j2", "j3", "a1", "d1", "r1", "j4"], "zip": Zip()}
         photos, actions, warnings = M.resolve_photos(parsed, None)
     finally:
         M._upload_photo, M._find_photo, M._same_photo = saved
@@ -303,13 +444,14 @@ def _selfcheck_upload():
     assert sent["marked"] != src and sent["marked"] == watermark.apply(src) and seen["j1"] == sent["marked"], "the look-up sees what is uploaded"
     assert reads.count("j1") == 1, "the look-up and the upload read the file once between them"
     assert sent["plain"] == src and seen["j2"] == src, "no marker, no change: the bytes are the ones in the document"
-    assert [a.get("watermark") for a in actions] == [True, None, None, None, None, True], actions
+    assert [a.get("watermark") for a in actions] == [True, None, None, None, None, True, True], actions
+    assert sent["left"] == watermark.apply(src, left=True) and [bool(a.get("watermark_left")) for a in actions] == [False] * 6 + [True], actions
     assert any("沒有重傳，所以沒加浮水印：old" in w for w in warnings), warnings
     assert any("浮水印沒加上" in w and "moving" in w for w in warnings) and sent["moving"] == anim, warnings
     # a marked picture that already has the logo goes up as it is, with a warning and its own flag; only marked pictures are looked at
     assert sent["had"] == done and actions[4].get("watermark_existing") and not actions[4].get("watermark"), actions[4]
     assert any("已經有環資浮水印，沒有再壓" in w and "had" in w for w in warnings), warnings
-    assert len(looked) == 4, "marked, moving, had and reused were read for marking; plain was not, old was found by name: %d" % len(looked)
+    assert len(looked) == 5, "marked, moving, had, reused and left were read for marking; plain was not, old was found by name: %d" % len(looked)
     # reused from the site: the site's file is only taken when it is byte for byte the watermarked file the look-up was shown, so the flag is true
     assert "reused" not in sent and seen["r1"] == watermark.apply(src) and actions[5]["action"] == "既有（站上同一張）", (sent.keys(), actions[5])
 
@@ -319,5 +461,7 @@ def _selfcheck():
     _selfcheck_detect()
     _selfcheck_markers()
     _selfcheck_parse()
+    _selfcheck_loose()
+    _selfcheck_alt()
     _selfcheck_upload()
     print("watermark selfcheck ok")

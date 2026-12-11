@@ -22,6 +22,7 @@ from submit_gdoc import (  # noqa: F401
     byline_plan,
     parse_gdoc,
     parse_url,
+    read_byline,
     submit,
     title_candidates,
 )
@@ -844,26 +845,148 @@ def _selfcheck():
 
 
 def _selfcheck_byline_plan():
-    """spec 019: every row of the mapping, plus the odd folder and document names seen in the submission folder."""
-    def plan(chain, doc):
-        r = byline_plan(chain, doc)
-        return r and (r["section"], r["categories"], r["field"], r["person"])
+    """spec 019: every row of the mapping, plus the odd folder and document names seen in the submission folder; then the byline
+    at the top of the body: the folder's person, someone else, only the body, only the folder, and the ways it is written."""
+    def plan(chain, doc, line=None, column=False):
+        r = byline_plan(chain, doc, line, column)
+        return r and (r["section"], r["categories"], r["people"])
     tw = ("時事新聞", ["台灣新聞"])
-    assert plan(["1_台灣新聞", "2026_小明交稿區"], "稿") == tw + ("reporters", "小明")
-    assert plan(["1_台灣新聞", "大華交稿區(內部)", "子資料夾"], "稿") == tw + ("reporters", "大華")
-    assert plan(["1_台灣新聞", "編輯交稿區"], "2026年3月_小美交稿區") == tw + ("reporters", "小美")
-    assert plan(["1_台灣新聞", "編輯交稿區"], "2026小芳") == tw + ("reporters", "小芳")
-    assert plan(["1_台灣新聞", "外稿交稿區"], "2026志明") == tw + ("stringers", "志明")
-    assert plan(["1_台灣新聞", "交稿存檔區"], "x") == tw + (None, None)
-    assert plan(["1_台灣新聞", "20260710-巴威颱風"], "x") == tw + (None, None)
-    assert plan(["1_台灣新聞"], "2026建國") == tw + (None, None)
-    assert plan(["2_國際新聞"], "2026淑芬交稿區") == ("時事新聞", ["國際新聞"], "translators", "淑芬")
-    assert plan(["4_專欄"], "2026花花草草專欄交稿區") == ("專欄", ["花花草草"], None, None)
-    assert plan(["4_專欄"], "2026春嬌") == ("專欄", [], "writers", "春嬌")
+    assert plan(["1_台灣新聞", "2026_小明交稿區"], "稿") == tw + ([("reporters", "小明")],)
+    assert plan(["1_台灣新聞", "大華交稿區(內部)", "子資料夾"], "稿") == tw + ([("reporters", "大華")],)
+    assert plan(["1_台灣新聞", "編輯交稿區"], "2026年3月_小美交稿區") == tw + ([("reporters", "小美")],)
+    assert plan(["1_台灣新聞", "編輯交稿區"], "2026小芳") == tw + ([("reporters", "小芳")],)
+    assert plan(["1_台灣新聞", "外稿交稿區"], "2026志明") == tw + ([("stringers", "志明")],)
+    assert plan(["1_台灣新聞", "交稿存檔區"], "x") == tw + ([],)
+    assert plan(["1_台灣新聞", "20260710-巴威颱風"], "x") == tw + ([],)
+    assert plan(["1_台灣新聞"], "2026建國") == tw + ([],)
+    assert plan(["2_國際新聞"], "2026小芬交稿區") == ("時事新聞", ["國際新聞"], [("translators", "小芬")])
+    assert plan(["4_專欄"], "2026花花草草專欄交稿區") == ("專欄", ["花花草草"], [])
+    assert plan(["4_專欄"], "2026春嬌") == ("專欄", [], [("writers", "春嬌")])
     r = byline_plan(["1_台灣新聞", "編輯交稿區"], "2026 阿明工讀上稿 & 外電摘錄")
-    assert r["field"] is None and r["person"] is None and "阿明工讀上稿" in r["notes"][0], r
-    assert byline_plan(["5_副刊", "子資料夾"], "2026小玲交稿區") == {"section": "副刊", "categories": [], "field": None, "person": None, "notes": []}
+    assert r["people"] == [] and "阿明工讀上稿" in r["notes"][0], r
+    assert byline_plan(["5_副刊", "子資料夾"], "2026小玲交稿區") == {"section": "副刊", "categories": [], "people": [], "notes": [],
+                                                              "warnings": []}
     assert byline_plan(["7_MCP測試"], "x") is None and byline_plan([], "x") is None
+
+    # 12-11: the byline written at the top of the body goes first
+    intl, mine, desk = ["2_國際新聞"], ["1_台灣新聞", "外稿交稿區"], ["1_台灣新聞", "編輯交稿區"]
+    # it names the folder's person: its roles win, and every name on it was read, so the line may leave the body
+    line = "編譯：王小明；審校：林小芬／環境資訊中心綜合外電"
+    r = byline_plan(intl, "2026小芬", line)
+    assert (r["people"], r["line"]) == ([("translators", "王小明"), ("reviewers", "林小芬")], line), r
+    assert plan(mine, "2026志明", "文：陳志明、李大華")[2] == [("stringers", "陳志明"), ("stringers", "李大華")]   # 文 keeps the folder's field
+    # it names someone else (or no one the tool can read): no author at all, and a warning
+    for line in ("記者：王小明", "文/某某基金會議題研究員王小明"):
+        r = byline_plan(desk, "2026小芳", line)
+        assert r["people"] == [] and "line" not in r and r["warnings"] == [
+            "內文開頭署名「%s」，跟交稿區的「小芳」對不上，沒有掛作者，請到後台確認" % line], r
+    # except in an international-desk document, which gathers other people's translations: the byline as written, no warning
+    line = "編譯：王小明；審校：李大華／環境資訊中心綜合外電"
+    r = byline_plan(intl, "2026小芬", line)
+    assert (r["people"], r["warnings"], r["line"]) == ([("translators", "王小明"), ("reviewers", "李大華")], [], line), r
+    r = byline_plan(intl, "2026小芬", "文/某某基金會議題研究員王小明")
+    assert (r["people"], r["warnings"]) == ([], []) and "line" not in r and "看不出人名" in r["notes"][0], r
+    # only the body (no person in the folder): 文 is 文, an in-house report a reporter's, never 編譯
+    assert plan(["1_台灣新聞", "交稿存檔區"], "x", "文／王小明")[2] == [("writers", "王小明")]
+    assert plan(intl, "2026 阿明工讀上稿 & 外電摘錄", "作者：王小明（某大學教授）")[2] == [("writers", "王小明")]
+    assert plan(intl, "2026小芬", "文：林小芬／環境資訊中心 報導")[2] == [("reporters", "林小芬")]
+    r = byline_plan(["5_副刊"], "x", "整理：編輯室；文／黃小美、某某基金會議題研究員王小明")
+    assert r["people"] == [("writers", "黃小美")] and "line" not in r and r["notes"] == [      # a name left unattached: the line stays
+        "「整理：編輯室」後台沒有對應的作者欄位，沒有掛", "內文署名「某某基金會議題研究員王小明」看不出人名，沒有掛"], r
+    # only the folder: nothing signed, the template's stand-in left as it was, or an outlet alone; the line stays
+    assert plan(mine, "2026志明", "文：某某（假名，請改成記者姓名）") == tw + ([("stringers", "志明")],)
+    assert "line" not in byline_plan(mine, "2026志明", "文：某某（假名，請改成記者姓名）")
+    r = byline_plan(intl, "2026小芬", "稿源：Mongabay")
+    assert r["people"] == [("translators", "小芬"), ("sources", "Mongabay")] and "line" not in r, r
+    # a column kept in an international-desk document: 專欄 and its writer, not the document's owner
+    r = byline_plan(intl, "2026小芬", "文／楊小妮；審校：李大華", column=True)
+    assert (r["section"], r["categories"], r["people"], r["warnings"]) == ("專欄", [], [("writers", "楊小妮"), ("reviewers", "李大華")], []), r
+    assert r["line"] == "文／楊小妮；審校：李大華", r
+    assert plan(intl, "2026小芬", None, True) == ("專欄", [], []) and plan(mine, "2026志明", None, True) == tw + ([("stringers", "志明")],)
+
+    # how a byline is written: slashes and colons, full or half width, the international desk's order, titles and outlets around names
+    for line, want in (
+            ("文／王小明", [("文", "王小明")]), ("文/王小明", [("文", "王小明")]), ("文：王小明", [("文", "王小明")]),
+            ("文:王小明", [("文", "王小明")]), ("文 ／ 王小明", [("文", "王小明")]), ("撰文／王小明", [("撰文", "王小明")]),
+            ("撰稿:王小明", [("撰稿", "王小明")]), ("整理／王小明", [("整理", "王小明")]), ("採訪：王小明", [("採訪", "王小明")]),
+            ("編譯/王小明", [("編譯", "王小明")]), ("文／王小明 研究員", [("文", "王小明")]),
+            ("文／環境資訊中心 特約記者 王小明", [("特約記者", "王小明")]),
+            ("記者：王小明、李大華／環境資訊中心 報導", [("記者", "王小明"), ("記者", "李大華")]),
+            ("特約記者：王小明；環境資訊中心 泰國報導", [("特約記者", "王小明")]),
+            ("編譯：王小明／審校：李大華／環境資訊中心 綜合外電", [("編譯", "王小明"), ("審校", "李大華")]),
+            ("環境資訊中心綜合外電；王小明、陳小美 編譯；李大華審校", [("編譯", "王小明"), ("編譯", "陳小美"), ("審校", "李大華")]),
+            ("王小明 編譯；李大華 審校  稿源：Mongabay", [("編譯", "王小明"), ("審校", "李大華"), ("稿源", "Mongabay")]),
+            ("轉載自某刊物；作者：Jane Doe（研究員）；王小明 編譯", [("作者", "Jane Doe"), ("編譯", "王小明")]),
+            ("外部審校", None), ("記者交稿 （含上圖跟圖說）", None), ("審校：", None), ("編輯紀錄：", None), ("這是第一段，文：不算。", None)):
+        assert read_byline(line) == want, (line, read_byline(line))
+
+    # parse_gdoc reads the first byline at the top of the tab (not past an image) and whether the tab says it is a column
+    p = lambda t, img=None: {"paragraph": {"paragraphStyle": {"namedStyleType": "NORMAL_TEXT"}, "elements": (
+        [{"textRun": {"content": t + "\n", "textStyle": {}}}] if t else []) + (
+        [{"inlineObjectElement": {"inlineObjectId": img}}] if img else [])}}
+    tab = lambda title, body: {"tabs": [{"tabProperties": {"tabId": "t.x", "title": title}, "documentTab": {"body": {"content": body}}}]}
+    head = [p("專欄編輯紀錄："), p("記者交稿 （含上圖跟圖說）"), p("示範標題"), p("文／楊小妮；審校：李大華"), p("第一段。")]
+    parsed = parse_gdoc(tab("示範分頁", head), "t.x", "20261211")
+    assert (parsed["byline_line"], parsed["column"]) == ("文／楊小妮；審校：李大華", True), parsed["byline_line"]
+    parsed = parse_gdoc(tab("外電_示範", [p("示範標題"), p("", img="k1"), p("編譯：王小明")]), "t.x", "20261211")
+    assert (parsed["byline_line"], parsed["column"]) == (None, False)
+    assert parse_gdoc(tab("專欄_示範", [p("示範標題"), p("第一段。")]), "t.x", "20261211")["column"]
+
+    # submit() hands the plan the tab's byline and moves the plan's warning into the report
+    seen, mod = [], vars(M)
+    saved = mod["fetch"], sd.submit_parsed
+    try:
+        mod["fetch"] = lambda url: (tab("稿", [p("示範標題"), p("記者：王小明"), p("第一段。")]), "t.x", (desk, "2026小芳"))
+        sd.submit_parsed = lambda parsed, report, dry_run: seen.append(parsed["byline_plan"]) or {"warnings": [], "todo": []}
+        out = submit("u", dry_run=True)
+        assert seen[0]["people"] == [] and "warnings" not in seen[0] and any("跟交稿區的「小芳」對不上" in w for w in out["warnings"]), (seen, out)
+    finally:
+        mod["fetch"], sd.submit_parsed = saved
+
+    # submit_parsed takes the byline line out of the body's first paragraph only when every name on it has exactly one author
+    line = "文／楊小妮；審校：李大華"
+    g = lambda: {"title": "題", "meta": {}, "spans": {}, "body_media": [], "pre_media": [], "zip": None, "pairs": [],
+                 "items": [("h3", "示範小標"), ("p", line), ("p", "第一段。")],      # a heading before it does not count
+                 "byline_plan": {"section": "專欄", "categories": [], "people": [("writers", "楊小妮"), ("reviewers", "李大華")],
+                                 "notes": [], "line": line}}
+    rep = sd.submit_parsed(g(), {"warnings": [], "todo": []}, True)
+    assert "內文第一段的署名「%s」：作者都掛上時從內文拿掉" % line in rep["byline"]["planned"], rep["byline"]
+    import sys
+    import types
+    fake, old_cms, old_env = types.ModuleType("cms"), sys.modules.get("cms"), sd._load_env
+    fake.GQL, fake.LOGIN_WARNING = "http://localhost/graphql", None
+    fake.auth_headers, fake.gql_with = (lambda: {}), (lambda headers: fake.gql)
+    fake.connect_byline = lambda pid, data, q: None
+
+    def real(authors):
+        sent, asked = [], []
+
+        def gql(query, variables=None):
+            if "authors(" in query:
+                asked.append(query)
+                ends = tuple(w["name"]["endsWith"] for w in variables["w"].get("OR", [variables["w"]]))
+                return {"authors": [{"id": str(i), "name": n} for i, n in enumerate(authors) if n.endswith(ends)]}
+            if "sections(" in query:
+                return {"sections": [{"id": "1", "name": "專欄"}]}
+            if "createPost" in query:
+                sent.append(variables["d"])
+            return {"createPost": {"id": "9", "title": "[TEST] 題", "state": "draft"}}
+        fake.gql = gql
+        try:
+            sys.modules["cms"], sd._load_env = fake, lambda: None
+            out = sd.submit_parsed(g(), {"warnings": []}, False)
+        finally:
+            sd._load_env = old_env
+            sys.modules.pop("cms", None)
+            if old_cms is not None:
+                sys.modules["cms"] = old_cms
+        return out, [b["text"] for b in sent[0]["content"]["blocks"] if b["text"]], asked
+    out, texts, asked = real(["楊小妮", "李大華"])
+    assert texts == ["示範小標", "第一段。"] and len(asked) == 1, (texts, asked)      # asked once, before the draft, and reused to connect
+    assert out["byline"]["removed"] == ["內文第一段的署名「%s」已從內文拿掉" % line] and "審校：李大華" in out["byline"]["attached"], out["byline"]
+    out, texts, asked = real(["楊小妮"])                                        # one name not in the CMS: the line stays
+    assert texts == ["示範小標", line, "第一段。"] and "removed" not in out["byline"], (texts, out["byline"])
+    assert any("審校 李大華" in t for t in out["todo"]), out["todo"]
     print("byline plan ok")
 
 
