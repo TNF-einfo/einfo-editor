@@ -32,7 +32,7 @@ from xml.etree import ElementTree as ET
 import style_check
 
 # The submit binary's version: this is what latest.json on einfo-dist states, and the shell compares against it. The shell's version is the manifest's version; the two are separate
-VERSION = "0.17.0"
+VERSION = "0.18.0"
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"

@@ -1,4 +1,5 @@
-"""Style and typo reminders for the submission report (spec 015), from e-info's editing rules (CMS post 87081).
+"""Style and typo reminders for the submission report (spec 015), from e-info's editing rules (CMS post 87081). The rules
+themselves (`find`, `lines`) are shared with proofread_post (spec 029), which checks a post already in the CMS.
 
 Report-only: nothing in the draft changes. Text inside 「」『』《》〈〉 and URLs is left alone, since quotes and titles keep
 their original wording. Checks that need context (在／再, 的／得, 計畫 the noun or 計劃 the verb, foreign names on first
@@ -21,7 +22,9 @@ TYPOS = (("再接再勵", "再接再厲"), ("按步就班", "按部就班"), ("�
          ("濫芋充數", "濫竽充數"), ("既使", "即使"), ("渡假", "度假"), ("一昧", "一味"), ("相形見拙", "相形見絀"),
          ("針貶", "針砭"), ("煩燥", "煩躁"), ("義不容遲", "義不容辭"), ("記憶尤新", "記憶猶新"), ("迫不得以", "迫不得已"),
          ("不加思索", "不假思索"), ("一愁莫展", "一籌莫展"), ("破斧沉舟", "破釜沉舟"))
-SURE = [(re.escape(a), "「%s」改「%s」（87081 異體字表）" % (a, b)) for a, b in VARIANTS + WEEK]
+# 秘魯 (Peru) keeps the official 秘: an editorial exception, the 87081 table itself lists none
+EXCEPT = {"秘": "(?!魯)"}
+SURE = [(re.escape(a) + EXCEPT.get(a, ""), "「%s」改「%s」（87081 異體字表）" % (a, b)) for a, b in VARIANTS + WEEK]
 SURE += [(re.escape(a), "「%s」是錯字，應為「%s」" % (a, b)) for a, b in TYPOS]
 SURE += [
     (r"[Ａ-Ｚａ-ｚ０-９]+", "英文字母與數字用半形"),
@@ -42,6 +45,9 @@ MAYBE = [
 ]
 PAIRS = ("「」", "『』", "《》", "〈〉", "（）")
 CAP = 30
+PM = re.compile(r"PM\s?(2\.5|10)")
+PM_NOTE = "PM2.5、PM10 的數字要在後台設成下標（上稿工具不會帶下標）"    # the submission report: the draft has no styles yet
+PM_WHY = "PM2.5、PM10 的數字沒設成下標"                                 # proofread_post reads the CMS styles instead
 AI_RULES = ("回覆使用者時，請在這次回覆裡直接讀下面的全文，照環資〈文字與圖片編輯原則〉把程式查不到的問題一併列出（只列建議、不改稿，"
             "每條附原句片段）：在／再、的／得／地、做／作等錯字；計畫（名詞）與計劃（動詞）；一到十用國字、其餘用阿拉伯數字；"
             "外文名詞第一次出現附原文；書名、法規用《》，篇名用〈〉。沒找到就寫沒找到。"
@@ -63,11 +69,9 @@ def _line(why, occ):
     return "%s：共 %d 處（%s），例如「%s」" % (why, len(occ), "、".join(dict.fromkeys(w for w, _ in occ)), occ[0][1])
 
 
-def check(title, items):
-    """{"確定": [...], "建議": [...], "全文": "...", "請 AI 讀全文": "..."} for the title and the text items of a parsed submission."""
-    texts = [("標題", title or "")] + [("第 %d 段" % n, t) for n, (k, t) in enumerate(
-        ((k, t) for k, t in items if k in ("p", "h2", "h3", "h4", "list") and not t.startswith("【圖片】")), 1)]
-    hits = {"確定": {}, "建議": {}}                 # {level: {reason: [(where, snippet)]}}, so one reason shows once per article
+def find(texts):
+    """{level: {reason: [(where, snippet)]}} for labelled texts [(where, text)], so one reason shows once per article."""
+    hits = {"確定": {}, "建議": {}}
     for where, text in texts:
         if not re.search("[%s]" % CJK, text):      # an English paragraph or article follows English punctuation
             continue
@@ -79,10 +83,34 @@ def check(title, items):
         for o, c in PAIRS:
             if text.count(o) != text.count(c):
                 hits["確定"].setdefault("%s%s 沒成對" % (o, c), []).append((where, "%d 個 %s、%d 個 %s" % (text.count(o), o, text.count(c), c)))
+    return hits
+
+
+def lines(hits, extra=()):
+    """The report lines per level: one per reason, then `extra` after the 確定 ones, at most CAP each."""
     found = {level: [_line(why, occ) for why, occ in rs.items()] for level, rs in hits.items()}
-    if any(re.search(r"PM\s?(2\.5|10)", t) for _, t in texts):
-        found["確定"].append("PM2.5、PM10 的數字要在後台設成下標（上稿工具不會帶下標）")
-    out = {k: v[:CAP] + (["另有 %d 條沒列出" % (len(v) - CAP)] if len(v) > CAP else []) for k, v in found.items()}
+    found["確定"] += extra
+    return {k: v[:CAP] + (["另有 %d 條沒列出" % (len(v) - CAP)] if len(v) > CAP else []) for k, v in found.items()}
+
+
+def pm_unsubscripted(styled):
+    """[(where, snippet)] of PM2.5 and PM10 whose digits are not all in SUB style, from [(where, text, inlineStyleRanges)]
+    of Draft.js blocks, whose offsets count UTF-16 code units."""
+    out = []
+    for where, text, ranges in styled:
+        subs = [(r.get("offset", 0), r.get("offset", 0) + r.get("length", 0)) for r in ranges if r.get("style") == "SUB"]
+        for m in PM.finditer(text):
+            a, b = (len(text[:i].encode("utf-16-le")) // 2 for i in m.span(1))
+            if not all(any(s <= i < e for s, e in subs) for i in range(a, b)):
+                out.append((where, _snippet(text, m.start(), m.end())))
+    return out
+
+
+def check(title, items):
+    """{"確定": [...], "建議": [...], "全文": "...", "請 AI 讀全文": "..."} for the title and the text items of a parsed submission."""
+    texts = [("標題", title or "")] + [("第 %d 段" % n, t) for n, (k, t) in enumerate(
+        ((k, t) for k, t in items if k in ("p", "h2", "h3", "h4", "list") and not t.startswith("【圖片】")), 1)]
+    out = lines(find(texts), [PM_NOTE] if any(PM.search(t) for _, t in texts) else [])
     out["請 AI 讀全文"] = AI_RULES
     out["全文"] = "\n".join(t for _, t in texts if t)
     return out

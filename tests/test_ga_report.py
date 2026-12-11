@@ -50,7 +50,7 @@ def _selfcheck():
     seg = [(["Taiwan", "1920x1080", "desktop"], [400, 60, 1500, 200]),
            (["Singapore", "1920x1080", "desktop"], [300, 20, 0, 150]),
            (["United States", "1280x1200", "desktop"], [300, 20, 200, 150])]
-    calls = []
+    calls, pages = [], []
 
     def fake(b):
         calls.append(b)
@@ -64,7 +64,10 @@ def _selfcheck():
                    (["/node/9", "Taiwan", "1920x1080", "desktop"], [100, 20, 50, 50]),
                    (["/", "Singapore", "1920x1080", "desktop"], [300, 20, 0, 150])]
         elif dims[:1] == ("pagePath",):
-            got = {("pagePath",): [(["/node/7"], [1200, 100, 6000, 900])],
+            if flt.get("stringFilter"):                   # per-post stats: /node/<id> plus paths with text after the id
+                assert flt["stringFilter"]["matchType"] == "FULL_REGEXP", flt
+                pages.append((flt["stringFilter"]["value"], b["dateRanges"][0]))
+            got = {("pagePath",): [(["/node/7"], [1200, 100, 6000, 900]), (["/node/7%E6%96%87"], [5, 1, 25, 1])],
                    ("pagePath",) + tuple(SEG): [(["/node/7", "Taiwan", "1920x1080", "desktop"], [1100, 90, 5900, 800]),
                                                 (["/node/7", "Singapore", "1920x1080", "desktop"], [100, 10, 100, 100])],
                    ("pagePath", "sessionDefaultChannelGroup", "sessionSource"): [
@@ -89,7 +92,7 @@ def _selfcheck():
     lines = text.split("\n")
     # The site estimate also drops /node/9, a bot on its own page inside a human segment: views and engagement from the
     # human page rows (300, 1400 s), its users and sessions taken off the segment's (60-20, 200-50 of 500 sessions)
-    assert lines[0] == "11/16-11/22" and "暫定規則 2026-12-11 版，本週排除 70% 的工作階段" in lines[1], lines[:2]
+    assert lines[0] == "11/16-11/22" and "暫定規則 2026-12-11b 版，本週排除 70% 的工作階段" in lines[1], lines[:2]
     assert lines[2] == "首頁：50（400）；總瀏覽：1,000（300）；平均參與時間：17 秒（35 秒）", lines[2]
     assert lines[4] == "A　700（400）｜1 分 18 秒（25 秒）" and lines[5] == "B　300（0）｜10 秒（0 秒）", lines[4:6]
     assert lines[7:] == ["來源（瀏覽）", "A 700（400）", "B 300（0）"], lines[7:]
@@ -116,9 +119,93 @@ def _selfcheck():
         return {"posts": [p]}
 
     text = weekly(fake, fake_sc, fake_gql, dt.date(2026, 11, 27))
-    for want in ("site 9｜1,234", "【11/16-11/22（統計至 11/27） 1 篇，1 篇破千】", "🥇（小明）1200（1100） T｜每次瀏覽 5 秒",
+    for want in ("site 9｜1,234", "【11/16-11/22（統計至 11/27） 1 篇，1 篇破千】", M.ORDERS["views"],
+                 "🥇（小明）1205（1100） T｜每次瀏覽 5 秒｜刊出 1116 10:00｜/node/7",
                  "自然流量：800 直接流量：300 電子報：100", "關鍵字：q(3)40", "小明：1", "11/9-11/15（流量統計 11/9-11/22）"):
         assert want in text.split("\n"), (want, text)
+    assert pages[0] == ("/node/(7)([^0-9].*)?", {"startDate": "2026-11-16", "endDate": "2026-11-26"}), pages
+    pat = pages[0][0]                                    # what GA4 matches in full: the post, never a longer id or a preview
+    assert M.re.fullmatch(pat, "/node/7") and M.re.fullmatch(pat, "/node/7%E6%96%87") and M.re.fullmatch(pat, "/node/7/")
+    assert not any(M.re.fullmatch(pat, x) for x in ("/node/71", "/preview-server/node/7", "/node/17"))
+    assert M.NODE.match("/node/2441123").group(1) == "2441123" and M.NODE.match("/node/244112abc").group(1) == "244112"
+
+    # One group of an older week (spec 030): international news published the week before, counted to that week's Sunday;
+    # no site block, ordered by views by default or by publish time; posts outside the publish week are left out
+    intl = [dict(p, id="7", title="COP31", publishTime="2026-11-23T08:10:00.000Z", categories=[{"name": "國際新聞"}]),
+            dict(p, id="8", title="PFAS", publishTime="2026-11-23T01:20:00.000Z", categories=[{"name": "國際新聞"}]),
+            dict(p, id="9", title="海豹", publishTime="2026-12-02T01:00:00.000Z", categories=[{"name": "國際新聞"}])]
+
+    def intl_gql(q, v):
+        assert (v["a"], v["b"]) == ("2026-11-23T00:00:00+08:00", "2026-12-07T00:00:00+08:00"), v
+        return {"posts": intl}
+
+    calls.clear()
+    pages.clear()
+    week = M.week_of("2026-12-02", dt.date(2026, 12, 18))
+    text = weekly(fake, None, intl_gql, dt.date(2026, 12, 18), week, "國際新聞").split("\n")
+    assert text[:4] == ["== 國際新聞 ==", "11/23-11/29（流量統計 11/23-12/6）", M.ORDERS["views"], ""], text
+    assert text[4].startswith("1123 COP31 1205（1100）") and text[4].endswith("｜刊出 1123 16:10｜/node/7"), text
+    assert "1123 PFAS 0（0）｜每次瀏覽 0 秒｜刊出 1123 09:20｜/node/8" in text and "海豹" not in "".join(text), text
+    assert pages[0] == ("/node/(7|8)([^0-9].*)?", {"startDate": "2026-11-23", "endDate": "2026-12-06"}), pages
+    assert not any(b["dimensions"] == [] for b in calls)  # no site totals for one group
+    text = weekly(fake, None, intl_gql, dt.date(2026, 12, 18), week, "國際新聞", "time").split("\n")
+    assert text[2] == M.ORDERS["time"] and text[4].startswith("1123 PFAS") and text[7].startswith("1123 COP31"), text
+    # the newest week counts the other groups up to yesterday; an older one stops at its own Sunday
+    text = weekly(fake, None, lambda q, v: {"posts": [dict(p, publishTime="2026-12-01T02:00:00.000Z")]},
+                  dt.date(2026, 12, 18), week, "即時新聞", "time").split("\n")
+    assert text[1] == "【11/30-12/6（流量統計 11/30-12/6） 1 篇，1 篇破千】", text
+    assert text[4].startswith("🥇（小明）1205（1100） T"), text   # medals stay by views when ordered by time
+
+    assert M.week_of("2026-11-30", dt.date(2026, 12, 11)) == M.week_of("2026-12-06", dt.date(2026, 12, 11)) \
+        == (dt.date(2026, 11, 30), dt.date(2026, 12, 6))
+    for day in ("2026-12-08", "2026-12-20", "2026/11/30"):    # this week, a future week, a bad date
+        try:
+            M.week_of(day, dt.date(2026, 12, 11))
+            raise AssertionError(day)
+        except RuntimeError:
+            pass
+    # Bad or mixed arguments are refused before any token or request
+    for kw in ({"week": "2026-11-30", "start_date": "2026-11-23"}, {"group": "國際新聞", "dimensions": "pagePath"},
+               {"order": "time", "url": "https://e-info.org.tw/node/1"}, {"group": "台灣新聞"}, {"order": "title"},
+               {"week": "2999-01-04"}):
+        try:
+            ga4_tool(**kw)
+            raise AssertionError(kw)
+        except RuntimeError as e:
+            assert "GA4 資源" not in str(e) and "授權" not in str(e), (kw, e)
+    import cms
+    assert cms.SPECS["get_ga4_report"]["inputSchema"]["properties"]["group"]["enum"] == M.GROUP_NAMES
+
+    # The public site's GraphQL proxy: fixed host by CMS, the tool's UA, no login; errors become messages
+    class Resp:
+        def __init__(self, status, body):
+            self.status_code, self._body = status, body
+
+        def json(self):
+            return self._body
+
+    sent, saved_post, saved_gql = [], cms.httpx.post, cms.GQL
+    try:
+        cms.GQL = "https://cms.e-info.org.tw/api/graphql"
+        cms.httpx.post = lambda url, **k: sent.append((url, k["headers"])) or Resp(200, {"data": {"posts": intl}})
+        assert cms.public_gql(M.POSTS_Q, {"a": "x", "b": "y"}) == {"posts": intl}
+        assert sent == [("https://e-info.org.tw/api/graphql", {"User-Agent": cms.UA})], sent
+        assert not any(w in M.POSTS_Q.lower() for w in ("users", "members", "event"))   # words the proxy refuses
+        for resp in (Resp(403, {"error": "blocked"}), Resp(200, {"errors": [{"message": "bad‮query"}]}), Resp(200, {})):
+            cms.httpx.post = lambda url, resp=resp, **k: resp
+            try:
+                cms.public_gql(M.POSTS_Q)
+                raise AssertionError(resp._body)
+            except RuntimeError as e:
+                assert "‮" not in str(e)
+        cms.GQL = "https://evil.example/api/graphql"
+        try:
+            cms.public_gql(M.POSTS_Q)
+            raise AssertionError("an unknown CMS host got a public site")
+        except RuntimeError:
+            pass
+    finally:
+        cms.httpx.post, cms.GQL = saved_post, saved_gql
 
     today = dt.date(2026, 12, 3)
     assert check_range(None, None, today) == (dt.date(2026, 11, 23), dt.date(2026, 11, 29))

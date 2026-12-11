@@ -5,6 +5,29 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-11
+
+### Added
+
+- `proofread_post` (read-only): checks one post already in the CMS for typos and house style. Given a node number, a
+  public article URL or an admin edit-page URL, it reads the title, lead, body and the captions, info boxes and
+  annotations in the body with the person's own CMS login, runs the submission report's style rules on them, flags
+  PM2.5 and PM10 whose digits are not set as subscript and characters a reader cannot see, and hands the article text
+  to the host to read for what the rules miss. Drafts and published posts both work, one post at a time, within what
+  the login can read; it writes nothing.
+
+### Changed
+
+- The style check no longer asks to change 秘 to 祕 in 秘魯 (Peru), the country's official name; every other 秘 is
+  still flagged. This applies to the submission report and to `proofread_post`.
+- `get_ga4_report`'s meeting report takes `week` (any finished week), `group` (one of the five sections) and `order`
+  (`views`, the default, or `time`), reads the week's posts from the public site so it no longer needs the CMS login,
+  and ends each post with its publish time (MMDD HH:MM) and path. A post's views now include paths with text after its
+  id (`/node/244112…`), and the bot rule 2026-12-11b widens 0.17.0's host filter to every e-info.org.tw subdomain except
+  the CMS preview, which adds 13,000 to 48,000 raw views a week in November 2026 and under 500 to the estimate.
+  `get_post` returns the section and categories. The rule keeps the name 2026-12-11b instead of taking the release
+  date, which 0.17.0's rule already uses.
+
 ## [0.17.0] - 2026-12-11
 
 ### Added

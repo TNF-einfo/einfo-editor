@@ -22,8 +22,11 @@ from urllib.parse import urlsplit
 import httpx
 
 API = "https://analyticsdata.googleapis.com/v1beta/properties/%s:runReport"
-BOT_RULE_VERSION = "2026-12-11"
-HOSTS = {"filter": {"fieldName": "hostName", "inListFilter": {"values": ["e-info.org.tw", "www.e-info.org.tw"]}}}
+BOT_RULE_VERSION = "2026-12-11b"
+# e-info.org.tw and every subdomain except the CMS's own preview; cloud hosts, Google Translate proxies and IPs never match
+HOSTS = {"andGroup": {"expressions": [
+    {"filter": {"fieldName": "hostName", "stringFilter": {"matchType": "FULL_REGEXP", "value": r"(.+\.)?e-info\.org\.tw"}}},
+    {"notExpression": {"filter": {"fieldName": "hostName", "inListFilter": {"values": ["cms.e-info.org.tw"]}}}}]}}
 BOT_RES = {"1280x1200", "1366x1366", "1600x1600", "1280x1600", "800x600"}
 MIN_VIEWS, MAX_ENG = 30, 1.0                  # a segment with 30+ views and under 1 s of engagement per view is a bot
 SEG = ["country", "screenResolution", "deviceCategory"]
@@ -48,8 +51,8 @@ def last_week(today):
 
 
 def body(start, end, dims, flt=None, order=False, limit=100000):
-    """Every query counts only the two production host names: the property also records v2, backstage, farmland and other
-    subdomains and cloud hosts (5% to 10% of raw views a week in November 2026)."""
+    """Every query counts only HOSTS: the property also records the CMS preview, the site's cloud host, Google Translate
+    proxies and IP addresses, none of them readers."""
     b = {"dateRanges": [{"startDate": str(start), "endDate": str(end)}], "dimensions": [{"name": d} for d in dims],
          "metrics": [{"name": m} for m in MET], "limit": limit,
          "dimensionFilter": {"andGroup": {"expressions": [HOSTS, flt]}} if flt else HOSTS}
@@ -184,6 +187,8 @@ SC_API = "https://searchconsole.googleapis.com/webmasters/v3/sites/sc-domain%3Ae
 # (meeting heading, CMS section, CMS category or None, weeks back): international news is reported a week later
 GROUPS = (("即時新聞", "時事新聞", "台灣新聞", 0), ("國際新聞", "時事新聞", "國際新聞", 1),
           ("評論觀點", "評論", None, 0), ("知識型專欄", "專欄", None, 0), ("副刊", "副刊", None, 0))
+GROUP_NAMES = [g for g, *_ in GROUPS]
+# Read through the public site's GraphQL proxy (spec 030), which refuses any query naming users, members or events
 POSTS_Q = """query($a: DateTime!, $b: DateTime!) {
   posts(where: { state: { equals: "published" }, publishTime: { gte: $a, lt: $b } }, orderBy: { publishTime: asc }, take: 500) {
     id title publishTime otherByline section { name } categories { name }
@@ -213,18 +218,35 @@ def md(d):
     return "%d/%d" % (d.month, d.day)
 
 
-def page_stats(post, paths, first, last):
-    """{path: (raw metrics, human estimate, [organic, direct, newsletter] views)} over first..last; paths are ASCII."""
-    flt = {"filter": {"fieldName": "pagePath", "inListFilter": {"values": paths}}}
-    raw = {d[0]: m for d, m in rows(post, body(first, last, ["pagePath"], flt))}
-    est = split(rows(post, body(first, last, ["pagePath"] + SEG, flt)), 1)
-    ch = {}
-    for d, m in rows(post, body(first, last, ["pagePath", "sessionDefaultChannelGroup", "sessionSource"], flt)):
-        c = ch.setdefault(d[0], [0.0, 0.0, 0.0])
-        c[0] += m[V] if d[1] in ("Organic Search", "Organic Social") else 0
-        c[1] += m[V] if d[1] == "Direct" else 0
-        c[2] += m[V] if "電子報" in d[2] else 0
-    return {p: (raw.get(p, ZERO), est.get((p,), (ZERO, ZERO))[1], ch.get(p, [0.0, 0.0, 0.0])) for p in paths}
+def stamp(p):
+    """Publish time as MMDD HH:MM, Taiwan time: the order of two posts of the same day."""
+    return dt.datetime.fromisoformat(p["publishTime"].replace("Z", "+00:00")).astimezone(TAIPEI).strftime("%m%d %H:%M")
+
+
+NODE = re.compile(r"/node/([0-9]+)(?![0-9])", re.I)    # GA4's regular expressions ignore case by default
+CHUNK = 50                                              # ids per regular expression, to keep each one short
+
+
+def page_stats(post, ids, first, last):
+    """{post id: (raw metrics, human estimate, [organic, direct, newsletter] views)} over first..last. A path /node/<id>
+    followed by anything but a digit (a link that carried text after the id) counts for that post; the editors'
+    /preview-server/node/<id> does not."""
+    raw, seg, ch = {}, [], {}
+    for i in range(0, len(ids), CHUNK):
+        flt = {"filter": {"fieldName": "pagePath", "stringFilter": {
+            "matchType": "FULL_REGEXP", "value": "/node/(%s)([^0-9].*)?" % "|".join(ids[i:i + CHUNK])}}}
+        for d, m in rows(post, body(first, last, ["pagePath"], flt)):
+            r = raw.setdefault(NODE.match(d[0]).group(1), [0.0] * len(MET))
+            for k, v in enumerate(m):
+                r[k] += v                                # users summed over a post's paths slightly overcount people
+        seg += [([NODE.match(d[0]).group(1)] + d[1:], m) for d, m in rows(post, body(first, last, ["pagePath"] + SEG, flt))]
+        for d, m in rows(post, body(first, last, ["pagePath", "sessionDefaultChannelGroup", "sessionSource"], flt)):
+            c = ch.setdefault(NODE.match(d[0]).group(1), [0.0, 0.0, 0.0])
+            c[0] += m[V] if d[1] in ("Organic Search", "Organic Social") else 0
+            c[1] += m[V] if d[1] == "Direct" else 0
+            c[2] += m[V] if "電子報" in d[2] else 0
+    est = split(seg, 1)
+    return {i: (raw.get(i, ZERO), est.get((i,), (ZERO, ZERO))[1], ch.get(i, [0.0, 0.0, 0.0])) for i in ids}
 
 
 def queries(sc_post, first, last, aid=None, n=10):
@@ -236,21 +258,24 @@ def queries(sc_post, first, last, aid=None, n=10):
     return [(one_line(x["keys"][0]), int(x["clicks"]), int(x["impressions"])) for x in sc_post(b).get("rows", [])]
 
 
-def article_lines(g, items, sc_post, first, upto):
-    """The meeting's lines for one group: [(post, (raw, human, channels))] sorted by raw views."""
+def article_lines(g, items, sc_post, first, upto, rank):
+    """The meeting's lines for one group: [(post, (raw, human, channels))] in the report's order; rank[id] is the
+    post's place by raw views (the medals). Each article line ends with its publish time and path."""
     out = []
-    for i, (p, (m, h, ch)) in enumerate(items):
+    for p, (m, h, ch) in items:
         p = dict(p, title=one_line(p["title"]))
         per_view = m[E] / m[V] if m[V] else 0.0
         flag = "（疑似被灌）" if m[V] and per_view < 1 else ""
         views = "%d（%d）" % (m[V], h[V])
+        where = "｜刊出 %s｜/node/%s" % (stamp(p), p["id"])
         if g == "即時新聞":
-            medal = MEDALS[i] if i < 3 else ""
-            out.append("%s（%s）%s %s｜每次瀏覽 %d 秒%s" % (medal, "、".join(byline(p)), views, p["title"], per_view, flag))
+            medal = MEDALS[rank[p["id"]]] if rank[p["id"]] < 3 else ""
+            out.append("%s（%s）%s %s｜每次瀏覽 %d 秒%s%s" % (medal, "、".join(byline(p)), views, p["title"], per_view, flag, where))
         elif g == "國際新聞":
-            out.append("%s %s %s｜每次瀏覽 %d 秒%s" % (taipei_day(p["publishTime"]).strftime("%m%d"), p["title"], views, per_view, flag))
+            out.append("%s %s %s｜每次瀏覽 %d 秒%s%s" % (taipei_day(p["publishTime"]).strftime("%m%d"), p["title"], views,
+                                                    per_view, flag, where))
         else:
-            out.append("%s %s" % (p["title"], views))
+            out.append("%s %s%s" % (p["title"], views, where))
             continue
         out.append("自然流量：%d 直接流量：%d 電子報：%d" % tuple(ch))
         kw = queries(sc_post, first, upto, aid=p["id"]) if sc_post else []
@@ -260,31 +285,57 @@ def article_lines(g, items, sc_post, first, upto):
     return out
 
 
-def weekly(post, sc_post, gql, today):
-    """The whole meeting template for the week before today: site block, site queries and the article groups."""
-    first, last = last_week(today)
-    upto = today - dt.timedelta(days=1)                 # the meeting counts up to the day before it is written
-    out = [site_block(post, first, last), "", "關鍵字（點擊｜曝光）"]
-    out += ["%s %d｜%s" % (q, c, num(i)) for q, c, i in (queries(sc_post, first, last) if sc_post else [])]
+ORDERS = {"views": "（照原始瀏覽數由多到少排；每篇最後是刊出時間與網址）", "time": "（照刊出時間由早到晚排；每篇最後是刊出時間與網址）"}
+
+
+def week_of(day, today):
+    """(Monday, Sunday) of the week holding the YYYY-MM-DD day; the week must be over."""
+    try:
+        d = dt.date.fromisoformat(day)
+    except ValueError:
+        raise RuntimeError("week 要寫成 YYYY-MM-DD。") from None
+    first = d - dt.timedelta(days=d.weekday())
+    if first + dt.timedelta(days=6) >= today:
+        raise RuntimeError("week 要填已經過完的一週（最晚是上一週，週一到週日）。")
+    return first, first + dt.timedelta(days=6)
+
+
+def weekly(post, sc_post, gql, today, week=None, group=None, order="views"):
+    """The meeting template for one week (default: the week before today): site block, site queries and the article
+    groups, or only the article group named. gql reads the public site (published posts only, no login)."""
+    first, last = week or last_week(today)
+    # the meeting counts up to the day before it is written; an older week stops at its own Sunday
+    latest = (first, last) == last_week(today)
+    upto = today - dt.timedelta(days=1) if latest else last
+    out = []
+    if group is None:
+        out += [site_block(post, first, last), "", "關鍵字（點擊｜曝光）"]
+        out += ["%s %d｜%s" % (q, c, num(i)) for q, c, i in (queries(sc_post, first, last) if sc_post else [])]
     posts = gql(POSTS_Q, {"a": "%sT00:00:00+08:00" % (first - dt.timedelta(days=7)),
                           "b": "%sT00:00:00+08:00" % (last + dt.timedelta(days=1))})["posts"]
     for g, _, _, back in GROUPS:
+        if group not in (None, g):
+            continue
         pf, pl = first - dt.timedelta(days=7 * back), last - dt.timedelta(days=7 * back)
         sl = last if back else upto
-        mine = [p for p in posts if group_of(p) == g and pf <= taipei_day(p["publishTime"]) <= pl]
-        stats = page_stats(post, ["/node/%s" % p["id"] for p in mine], pf, sl) if mine else {}
-        items = sorted(((p, stats["/node/%s" % p["id"]]) for p in mine), key=lambda x: -x[1][0][V])
-        head = "%s-%s（統計至 %s）" % (md(pf), md(pl), md(today)) if not back else "%s-%s（流量統計 %s-%s）" % (md(pf), md(pl), md(pf), md(sl))
+        mine = [p for p in posts if group_of(p) == g and pf <= taipei_day(p["publishTime"]) <= pl and str(p["id"]).isdigit()]
+        stats = page_stats(post, [str(p["id"]) for p in mine], pf, sl) if mine else {}
+        items = sorted(((p, stats[str(p["id"])]) for p in mine), key=lambda x: -x[1][0][V])
+        rank = {p["id"]: i for i, (p, _) in enumerate(items)}
+        if order == "time":
+            items.sort(key=lambda x: x[0]["publishTime"])
+        head = ("%s-%s（統計至 %s）" % (md(pf), md(pl), md(today)) if latest and not back
+                else "%s-%s（流量統計 %s-%s）" % (md(pf), md(pl), md(pf), md(sl)))
         if g == "即時新聞":
             head = "【%s %d 篇，%d 篇破千】" % (head, len(items), sum(1 for _, s in items if s[0][V] >= 1000))
-        out += ["", "== %s ==" % g, head, ""] + article_lines(g, items, sc_post, pf, sl)
+        out += ["", "== %s ==" % g, head, ORDERS[order], ""] + article_lines(g, items, sc_post, pf, sl, rank)
         if g == "即時新聞" and items:
             count = {}
             for p, _ in items:
                 for n in byline(p):
                     count[n] = count.get(n, 0) + 1
             out += ["本周稿量"] + ["%s：%d" % kv for kv in sorted(count.items(), key=lambda kv: -kv[1])]
-    return "\n".join(out)
+    return "\n".join(out).lstrip("\n")
 
 
 GA_DIMS = ("date", "pagePath", "pageTitle", "sessionDefaultChannelGroup", "sessionSource", "country", "deviceCategory")
@@ -368,16 +419,29 @@ def _token():
     return token
 
 
-def ga4_tool(start_date=None, end_date=None, dimensions=None, url=None, limit=10, exclude_bots=True):
-    """The get_ga4_report tool: no arguments gives the meeting template (needs the CMS login); otherwise a whitelisted query."""
+def ga4_tool(start_date=None, end_date=None, dimensions=None, url=None, limit=10, exclude_bots=True, week=None, group=None,
+             order=None):
+    """The get_ga4_report tool: the meeting template (all of it, or one group; any finished week) unless a whitelisted
+    query's arguments are given. The two modes do not mix."""
+    today = dt.datetime.now(TAIPEI).date()
+    free = any((start_date, end_date, dimensions, url))
+    if free and any((week, group, order)):
+        raise RuntimeError("week、group、order 是週報模式的參數，不能跟 start_date、end_date、dimensions、url 一起用；"
+                           "要看某週某分類就只帶 week、group。")
+    if not free:
+        span = week_of(week, today) if week else None
+        if group and group not in GROUP_NAMES:
+            raise RuntimeError("group 只能是這五個分類之一：%s。其他分類這支查不到，請照實告訴使用者。" % "、".join(GROUP_NAMES))
+        if order not in (None, "views", "time"):
+            raise RuntimeError("order 只能是 views（照瀏覽數）或 time（照刊出時間）。")
     prop = os.environ.get("EINFO_GA4_PROPERTY")
     if not prop:
         raise RuntimeError("安裝檔少了 GA4 資源的設定，請重裝最新版的環資編輯助手。")
-    token, today = _token(), dt.datetime.now(TAIPEI).date()
+    token = _token()
     post = poster(token, prop)
-    if not any((start_date, end_date, dimensions, url)):
-        import cms                                   # the article lists come from the CMS
-        return weekly(post, sc_poster(token), cms.gql, today)
+    if not free:
+        import cms                                   # the article lists come from the public site that matches the CMS
+        return weekly(post, sc_poster(token), cms.public_gql, today, span, group or None, order or "views")
     first, last = check_range(start_date, end_date, today)
     return free_ga(post, first, last, dims_of(dimensions, GA_DIMS), page_path(url) if url else None, limit, exclude_bots)
 
