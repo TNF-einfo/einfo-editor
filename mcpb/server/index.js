@@ -421,7 +421,7 @@ if (process.argv[2] === "selfcheck") {
   if (process.env.EINFO_SUBMIT_BIN) {
     const bin = process.env.EINFO_SUBMIT_BIN;
     const own = await listTools(bin);
-    check(own.tools.map((t) => t.name).join() === "cms_login,list_posts,get_post,submit_gdoc,check_similar_photos,get_ga4_report,get_search_console_report,weekly_newsletter"
+    check(own.tools.map((t) => t.name).join() === "cms_login,list_posts,get_post,submit_gdoc,check_similar_photos,get_ga4_report,get_search_console_report,weekly_newsletter,proofread_post"
       && own.tools.filter((t) => t.needs_gdoc_token).map((t) => t.name).join() === "submit_gdoc,get_ga4_report,get_search_console_report"
       && own.tools.find((t) => t.name === "submit_gdoc").google_scopes.join() === DOC_SCOPES.join(),
       "binary 的工具清單（binary 是舊的？）");
@@ -439,7 +439,7 @@ if (process.argv[2] === "selfcheck") {
     const want = [["cms_login", "自己關掉"], ["CMS_GRAPHQL_URL"], ["已開登入視窗"], ["已開登入視窗"], ["超出範圍"]];
     check(want.every((ws, i) => ws.every((w) => got[i].includes(w))), "binary 的回覆（binary 是舊的？）：\n" + got.join("\n"));
     const dev = await connect(mkCtx({ devBin: bin, testBase: false }));
-    check((await dev.client.listTools()).tools.length === 9, "開發模式的清單（八支加 gdoc_login）");
+    check((await dev.client.listTools()).tools.length === 10, "開發模式的清單（九支加 gdoc_login）");
     const r = await dev.client.callTool({ name: "get_post", arguments: {} });
     check(r.isError && text(r).includes("必填") && text(r).includes("目前用本機指定的程式"), "開發模式的回覆：" + text(r));
     // Across both sides: the access token the shell obtained goes to the source's submit_gdoc.fetch(), which makes real HTTP calls to the fake Google Drive and Docs.

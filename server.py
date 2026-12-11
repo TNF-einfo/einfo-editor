@@ -53,6 +53,11 @@ def get_post(id: str) -> dict:
 def weekly_newsletter(send_date: str | None = None) -> str:
     return cms.weekly_newsletter(send_date)
 
+
+@mcp.tool(annotations=_ann("proofread_post"), description=cms.SPECS["proofread_post"]["description"])
+def proofread_post(post: str) -> str:
+    return cms.proofread_post(post)
+
 @mcp.tool(annotations=_ann("submit_gdoc"))
 def submit_gdoc(url: str, dry_run: bool = False, doc_images: bool = False) -> dict:
     """把 Google 文件交稿區的**一個分頁**變成 CMS【草稿】：給那一篇分頁的網址（要有 `tab=`），不用下載。

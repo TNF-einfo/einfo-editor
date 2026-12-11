@@ -73,8 +73,8 @@ def _selfcheck():
     browser_session.profile_in_use = lambda profile, name="Chrome": in_use[0]
     try:
         assert set(TOOLS) == set(SPECS) == {"cms_login", "list_posts", "get_post", "submit_gdoc", "check_similar_photos",
-                                            "get_ga4_report", "get_search_console_report", "weekly_newsletter"}, \
-            "--tool 的白名單不能悄悄變多"
+                                            "get_ga4_report", "get_search_console_report", "weekly_newsletter",
+                                            "proofread_post"}, "--tool 的白名單不能悄悄變多"
         listed = tool_list()                   # the tool list the shell reads: one line of JSON, all four with a description and an object-typed Schema
         assert [t["name"] for t in listed] == list(TOOLS) and all(
             t["description"] and t["inputSchema"]["type"] == "object" and isinstance(t["needs_gdoc_token"], bool)
@@ -82,11 +82,12 @@ def _selfcheck():
         assert [t["name"] for t in listed if t["needs_gdoc_token"]] == ["submit_gdoc", "get_ga4_report", "get_search_console_report"]
         # Annotations: the viewers and reports are read-only; none of them destroys an existing manuscript
         assert [t["name"] for t in listed if t["annotations"].get("readOnlyHint")] == [
-            "list_posts", "get_post", "check_similar_photos", "get_ga4_report", "get_search_console_report", "weekly_newsletter"]
+            "list_posts", "get_post", "check_similar_photos", "get_ga4_report", "get_search_console_report", "weekly_newsletter",
+            "proofread_post"]
         assert {t["name"]: len(t["google_scopes"]) for t in listed} == {"cms_login": 0, "list_posts": 0, "get_post": 0,
                                                                        "submit_gdoc": 2, "check_similar_photos": 0,
                                                                        "get_ga4_report": 2, "get_search_console_report": 1,
-                                                                       "weekly_newsletter": 0}
+                                                                       "weekly_newsletter": 0, "proofread_post": 0}
         assert not any(t["annotations"].get("destructiveHint", True) and not t["annotations"].get("readOnlyHint") for t in listed)
         assert "\n" not in json.dumps(listed, ensure_ascii=False)
         # every tool that returns text written by others says it is not orders; only the login tool returns none

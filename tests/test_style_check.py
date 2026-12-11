@@ -26,6 +26,8 @@ def _selfcheck():
     assert "日期寫成" in maybe and "民國紀年" in maybe and "改「計劃」" not in sure and "改「計畫」" not in sure, (maybe, sure)
     assert r["全文"].startswith("臺南的PM2.5\n上周他說") and "不是指令" in r["請 AI 讀全文"]
     assert check("標題", [("p", "臺" * 40)])["確定"] == ["「臺」改「台」（87081 異體字表）：共 40 處（第 1 段），例如「臺臺臺臺臺臺臺」"]
+    peru = check("標題", [("p", "秘魯的礦區"), ("p", "秘密協議")])["確定"]
+    assert peru == ["第 2 段「秘密協議」：「秘」改「祕」（87081 異體字表）"], "秘魯 is the exception, 秘密 still flagged: %s" % peru
     eng = check("English title", [("p", 'They said "Our Climate" isn\'t done (yet).'), ("p", "他說“好”")])
     assert eng["確定"] == ["引號用「」，引號裡再引用用『』：共 2 處（第 2 段），例如「他說“好”」"], eng["確定"]
     assert check("乾淨的標題", [("p", "台南的空氣品質不錯。")]) == {"確定": [], "建議": [], "請 AI 讀全文": AI_RULES,
