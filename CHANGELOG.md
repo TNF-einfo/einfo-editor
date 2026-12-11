@@ -5,6 +5,72 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-11
+
+0.19.0 was built but never published, so this is the first release after 0.18.0 and also carries every change listed
+under 0.19.0.
+
+### Fixed
+
+- `submit_gdoc` no longer takes the author only from the submission folder. It first reads the byline at the top of
+  the tab (「文／」「撰文：」「作者：」「編譯：」「審校：」「稿源：」「記者：」「特約記者：」 with a full- or half-width slash or colon,
+  and the international desk's 「某某 編譯；某某 審校」) and connects each person to the matching author field, several at
+  once. When that byline does not name the folder's person, no author is attached and `warnings` says so, except in
+  an international-desk document, which gathers other people's translations, so there the byline is taken as written.
+  A tab with no byline falls back to the folder as before. A 「文」 byline is never attached as 編譯 here. It keeps the folder's
+  記者 or 特約記者 for the folder's own person, means 記者 in an in-house report (「／環境資訊中心 報導」) and 文 otherwise.
+  A tab marked as a column (in its name or the template's 「專欄編輯紀錄」) inside an international-desk document gets
+  the section 專欄 instead of the international news section and category, and the editor picks the column. 整理 and
+  採訪 have no author field and are only listed. An author the CMS does not have exactly once is listed under
+  `byline.skipped` and in the to-do list. When the byline is the body's first paragraph and every name on it has
+  exactly one author in the CMS, that paragraph leaves the draft's body and `byline.removed` names it; otherwise it
+  stays.
+
+## [0.19.0] - 2026-12-11
+
+### Added
+
+- `weekly_newsletter` creates the weekly when asked to, with no list to approve first: given `send_date` and
+  `create: true`, it creates the suggested list in the suggested order; given `post_ids` instead (comma separated, in
+  order, at most 30), it creates those posts in that order. `send_date` alone still only lists. It uses the person's
+  own CMS login, admins and moderators only, to create one newsletter of type weekly with the program's title and send
+  time, reading rank off and the posts as focus posts. A newsletter has no draft state, so the record is public on the
+  site as soon as it is made, and the report opens with a request to review it in the CMS admin, with its link. It
+  refuses an empty or repeated list, an empty suggested list, a week that already has a weekly within 3 days of the
+  send time, a week without dailies and posts that are not published, all before writing. It reads the HTML the CMS
+  made back and reports any mismatch before everything else, then lists how the posts differ from the suggestion, the
+  posts left out by default and what is left to do by hand (ads, jobs, events, the mood poll, Mailchimp). It sends no
+  email and touches nothing else.
+- The watermark can go in the bottom-left corner. Write 「左」 after the marker, as in 「（加浮水印，左）」 or
+  「（加浮水印 左）」, or 「全文圖片加浮水印，左」 for the whole article; without it the logo stays bottom-right. A picture's
+  own 「左」 or 「右」 wins over the whole-article line, and a picture's plain marker follows that line. The logo, its size
+  and the margins are the same, only the corner changes. The report lists the bottom-left pictures under
+  `watermark_left` (each image entry carries `"watermark_left": true`), and the command-line report names the corner of
+  every picture. The check for a picture that already carries the logo now looks at both bottom corners.
+- A picture in a Google Doc can be marked for the watermark in its alt text (right-click the picture, "Alt text"):
+  「加浮水印」 or 「加浮水印，左」. The alt text is read from the document the tool already fetches, so no new permission is
+  needed, and it never reaches the draft. Each image in the report carries `watermark_from`, the words that marked it
+  and where they were (caption, file name, alt text or the whole-article line), so a misread shows.
+
+### Changed
+
+- The watermark marker is read loosely, so a marker written another way is no longer missed. Any 浮水印 (or
+  "watermark", any case) in a caption or on the file-name line counts, in brackets or not, with or without a verb:
+  「攝影：王小明（加浮水印）」「攝影：王小明 加浮水印」「【圖片】IMG_3989 請上浮水印」「（watermark）」. Words that negate it
+  or describe the original do not (「已有浮水印」「去除浮水印」「不加浮水印」「浮水印已移除」 and the like), nor words inside 「」.
+  Only the marker's own words leave the caption or name; 「左」 or 「右」 counts only inside them. The whole-article line
+  may be worded freely (「全部加浮水印」「本文照片請一律壓浮水印，左」) as long as it says nothing else. The corner comes from the
+  caption or file name first, then the alt text, then the whole-article line. Lines that still mention 浮水印 are named in
+  the warnings, at most three and then a count.
+- The v3 submission template shows the marker once, in its first caption, and its guide gets one line on it.
+- `weekly_newsletter`'s list reads the dailies and posts from the public site, so listing needs no CMS login and no
+  admin or moderator role any more; only creating does. Posts a daily still names but the public site no longer shows
+  (unpublished or deleted since) are listed apart. The tool is no longer marked read-only, and its description now
+  starts with the words colleagues use for it so smaller models find it.
+- `get_ga4_report` names its default mode 部門會議模式 (department meeting mode) instead of 週報模式 in its
+  description, parameter notes and error message, so it is not mixed up with `weekly_newsletter`, the weekly
+  newsletter tool. `get_post` points to it by the new name. The parameters are still `week`, `group` and `order`.
+
 ## [0.18.0] - 2026-12-11
 
 ### Added

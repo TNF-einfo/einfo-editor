@@ -97,9 +97,10 @@ def _selfcheck_tags():
 
 
 def _selfcheck_byline():
-    """spec 019: connect only, exactly one author, zero or several skipped, failures never raise, a dry run sends nothing."""
+    """spec 019: connect only, one query for every author, each connected to its own field; an author the CMS has zero or several
+    times is skipped and goes on the editor's list; failures never raise, a dry run sends nothing."""
     import cms
-    plan = {"section": "時事新聞", "categories": ["台灣新聞"], "field": "reporters", "person": "小明", "notes": []}
+    plan = {"section": "時事新聞", "categories": ["台灣新聞"], "people": [("reporters", "小明")], "notes": []}
 
     def make(authors=(("5", "王小明"),), fail=()):
         sent = []
@@ -111,9 +112,11 @@ def _selfcheck_byline():
                 raise RuntimeError([{"message": name + " 壞了"}])
             if name == "updatePost":
                 return {"updatePost": {"id": v["id"]}}
+            if name == "authors(":                        # what the CMS answers: the OR of endsWith filters, one page of 50
+                ends = tuple(w["name"]["endsWith"] for w in v["w"].get("OR", [v["w"]]))
+                return {"authors": [{"id": i, "name": n} for i, n in authors if n.endswith(ends)][:50]}
             key = name[:-1]
-            return {key: [{"id": i, "name": n} for i, n in {"sections": [("1", "時事新聞")], "categories": [("2", "台灣新聞")],
-                                                              "authors": list(authors)}[key]]}
+            return {key: [{"id": i, "name": n} for i, n in {"sections": [("1", "時事新聞")], "categories": [("2", "台灣新聞")]}[key]]}
         return q, sent
     q, sent = make()
     r = attach_byline(q, "42", plan, cms)
@@ -128,16 +131,35 @@ def _selfcheck_byline():
         d = [s for s in sent if "updatePost" in s[0]][0][1]["d"]
         assert "reporters" not in d and "section" in d and r["skipped"] == [want], (r, d)
         assert r["attached"] == ["大分類：時事新聞", "中分類：台灣新聞"], r
+        assert r["todo"] == ["作者沒掛上（後台找不到或同名不只一位），請到後台確認：記者 小明"], r
+    # several people from a body byline: one authors query, each to its field; one person may sit in two fields
+    people = [("translators", "王小明"), ("reviewers", "林小芬"), ("translators", "林小芬"), ("sources", "Mongabay"), ("writers", "無此人")]
+    q, sent = make((("5", "王小明"), ("7", "林小芬"), ("8", "Mongabay"), ("9", "陳大明")))
+    r = attach_byline(q, "42", dict(plan, people=people, notes=["「整理：某某」後台沒有對應的作者欄位，沒有掛"]), cms)
+    assert sum("authors(" in s[0] for s in sent) == 1 and not any("endsWith: $n" in s[0] for s in sent), sent
+    d = [s for s in sent if "updatePost" in s[0]][0][1]["d"]
+    assert (d["translators"], d["reviewers"], d["sources"]) == ({"connect": [{"id": "5"}, {"id": "7"}]}, {"connect": [{"id": "7"}]},
+                                                               {"connect": [{"id": "8"}]}) and "writers" not in d, d
+    assert r == {"attached": ["大分類：時事新聞", "中分類：台灣新聞", "編譯：王小明", "審校：林小芬", "編譯：林小芬", "稿源：Mongabay"],
+                 "skipped": ["「整理：某某」後台沒有對應的作者欄位，沒有掛", "找不到名字以「無此人」結尾的作者"],
+                 "todo": ["作者沒掛上（後台找不到或同名不只一位），請到後台確認：文 無此人"]}, r
+    # a full page of 50 may have cut a namesake off: then each name is asked on its own
+    many = [(str(100 + k), "甲乙丙丁戊己庚辛壬癸"[k % 10] + "子丑寅卯辰"[k // 10] + "阿林") for k in range(50)]
+    q, sent = make(many + [("5", "王小明")])
+    r = attach_byline(q, "42", dict(plan, people=[("reporters", "王小明"), ("writers", "阿林")]), cms)
+    assert sum("authors(" in s[0] for s in sent) == 3, sent
+    assert "記者：王小明" in r["attached"] and "名字以「阿林」結尾的作者有 50 位，沒有接" in r["skipped"], r
     q, sent = make(fail=("updatePost",))
     r = attach_byline(q, "42", plan, cms)
     assert r["attached"] == [] and "掛分類與作者失敗：updatePost 壞了" in r["skipped"], r
     q, sent = make(fail=("sections(",))
     assert attach_byline(q, "42", plan, cms)["skipped"] == ["掛分類與作者失敗：sections( 壞了"]
     q, sent = make()
-    r = attach_byline(q, "42", plan, cms, dry_run=True)
-    assert sent == [] and r == {"planned": ["大分類：時事新聞", "中分類：台灣新聞", "記者：名字以「小明」結尾的作者", "正式上稿時才對到後台"]}, r
+    r = attach_byline(q, "42", dict(plan, people=[("reporters", "小明"), ("reviewers", "大華")]), cms, dry_run=True)
+    assert sent == [] and r == {"planned": ["大分類：時事新聞", "中分類：台灣新聞", "記者：名字以「小明」結尾的作者", "審校：名字以「大華」結尾的作者",
+                                            "正式上稿時才對到後台"]}, r
     q, sent = make()                                      # no byline planned: nothing asked about authors
-    attach_byline(q, "42", dict(plan, field=None, person=None), cms)
+    attach_byline(q, "42", dict(plan, people=[]), cms)
     assert not any("authors(" in s[0] for s in sent), sent
     print("byline selfcheck ok")
 
@@ -207,6 +229,7 @@ def _selfcheck_related():
     assert _attached_fields(rep) == {"標籤", "分類", "記者"}, _attached_fields(rep)
     assert _attached_fields({"byline": {"attached": ["中分類：台灣新聞"]}, "tags": {"attached": []}}) == {"分類"}
     assert _attached_fields({"byline": {"attached": ["特約記者：某某"]}}) == {"記者"} and _attached_fields({}) == set()
+    assert _attached_fields({"byline": {"attached": ["大分類：時事新聞", "稿源：Mongabay"]}}) == {"分類"}      # an outlet is not the author
     assert _part_lines(rep) == ["標籤：甲、乙", "大分類：時事新聞", "記者：某某", "相關文章：上稿已花 50 秒"], _part_lines(rep)
     print("related selfcheck ok")
 

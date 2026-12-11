@@ -426,7 +426,7 @@ def ga4_tool(start_date=None, end_date=None, dimensions=None, url=None, limit=10
     today = dt.datetime.now(TAIPEI).date()
     free = any((start_date, end_date, dimensions, url))
     if free and any((week, group, order)):
-        raise RuntimeError("week、group、order 是週報模式的參數，不能跟 start_date、end_date、dimensions、url 一起用；"
+        raise RuntimeError("week、group、order 是部門會議模式的參數，不能跟 start_date、end_date、dimensions、url 一起用；"
                            "要看某週某分類就只帶 week、group。")
     if not free:
         span = week_of(week, today) if week else None

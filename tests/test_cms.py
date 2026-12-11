@@ -80,10 +80,10 @@ def _selfcheck():
             t["description"] and t["inputSchema"]["type"] == "object" and isinstance(t["needs_gdoc_token"], bool)
             for t in listed), listed
         assert [t["name"] for t in listed if t["needs_gdoc_token"]] == ["submit_gdoc", "get_ga4_report", "get_search_console_report"]
-        # Annotations: the viewers and reports are read-only; none of them destroys an existing manuscript
+        # Annotations: the viewers and reports are read-only; none of them destroys an existing manuscript.
+        # weekly_newsletter creates one weekly newsletter when given create or post_ids (spec 027), so it is not read-only
         assert [t["name"] for t in listed if t["annotations"].get("readOnlyHint")] == [
-            "list_posts", "get_post", "check_similar_photos", "get_ga4_report", "get_search_console_report", "weekly_newsletter",
-            "proofread_post"]
+            "list_posts", "get_post", "check_similar_photos", "get_ga4_report", "get_search_console_report", "proofread_post"]
         assert {t["name"]: len(t["google_scopes"]) for t in listed} == {"cms_login": 0, "list_posts": 0, "get_post": 0,
                                                                        "submit_gdoc": 2, "check_similar_photos": 0,
                                                                        "get_ga4_report": 2, "get_search_console_report": 1,
