@@ -25,12 +25,12 @@ PY_SHA256 = "90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea4159"
 WHEEL_TAGS = ("-cp314-cp314-win_amd64.whl", "-py3-none-any.whl", "-py2.py3-none-any.whl")
 LOCK = ROOT / "freeze" / "requirements-runtime-win.txt"
 SOURCES = ("einfo_submit.py", "submit_gdoc.py", "cms.py", "browser_session.py", "ga_report.py", "style_check.py", "gdoc_originals.py",
-           "watermark.py",
-           "submit_docx.py",          # the entry the shells run (py/submit_docx.py); it runs einfo_submit.py
+           "watermark.py", "weekly.py",
+           "submit_docx.py",         # the entry the shells run (py/submit_docx.py); it runs einfo_submit.py
            # the selftests ship too: --selfcheck runs them, after every update on the editors' machines and in the smoke test
            "tests/__init__.py", "tests/test_einfo_submit.py", "tests/test_submit_gdoc.py", "tests/test_cms.py",
            "tests/test_browser_session.py", "tests/test_ga_report.py", "tests/test_style_check.py", "tests/test_gdoc_originals.py",
-           "tests/test_watermark.py")
+           "tests/test_watermark.py", "tests/test_weekly.py")
 LOGO = ROOT / "assets" / "eic-logo-white.png"      # spec 025: watermark.py reads it from assets/ next to itself
 TEMPLATE = ROOT / "templates" / "交稿模板.docx"
 # The zip holds it under an ASCII name, like everything else in it: the shells unpack with tar.exe, which on a Windows set to

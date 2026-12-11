@@ -22,7 +22,8 @@ from urllib.parse import urlsplit
 import httpx
 
 API = "https://analyticsdata.googleapis.com/v1beta/properties/%s:runReport"
-BOT_RULE_VERSION = "2026-12-01"
+BOT_RULE_VERSION = "2026-12-11"
+HOSTS = {"filter": {"fieldName": "hostName", "inListFilter": {"values": ["e-info.org.tw", "www.e-info.org.tw"]}}}
 BOT_RES = {"1280x1200", "1366x1366", "1600x1600", "1280x1600", "800x600"}
 MIN_VIEWS, MAX_ENG = 30, 1.0                  # a segment with 30+ views and under 1 s of engagement per view is a bot
 SEG = ["country", "screenResolution", "deviceCategory"]
@@ -47,10 +48,11 @@ def last_week(today):
 
 
 def body(start, end, dims, flt=None, order=False, limit=100000):
+    """Every query counts only the two production host names: the property also records v2, backstage, farmland and other
+    subdomains and cloud hosts (5% to 10% of raw views a week in November 2026)."""
     b = {"dateRanges": [{"startDate": str(start), "endDate": str(end)}], "dimensions": [{"name": d} for d in dims],
-         "metrics": [{"name": m} for m in MET], "limit": limit}
-    if flt:
-        b["dimensionFilter"] = flt
+         "metrics": [{"name": m} for m in MET], "limit": limit,
+         "dimensionFilter": {"andGroup": {"expressions": [HOSTS, flt]}} if flt else HOSTS}
     if order:
         b["orderBys"] = [{"metric": {"metricName": "screenPageViews"}, "desc": True}]
     return b
@@ -98,9 +100,26 @@ def split(rs, key_len):
 
 
 def total(post, start, end, flt=None):
-    """(exact raw metrics, human estimate, share of sessions excluded) for the whole site or one filter."""
+    """(exact raw metrics, human estimate, share of sessions excluded) for the whole site or one filter.
+
+    For the whole site a view also counts as a bot when its page's own segment is one (the rule the top ten pages use), so
+    a bot hidden in a big human segment on one page comes off the site estimate too (11/23-29: 39,233 views on one page).
+    Views and engagement come from the page rows; users and sessions of those page-level bots are taken off the
+    site-level ones, which counts a bot that opened several such pages more than once."""
     got = rows(post, body(start, end, [], flt), all_pages=False)
-    raw, hum = split(rows(post, body(start, end, SEG, flt)), 0).get((), (ZERO, ZERO))
+    site = rows(post, body(start, end, SEG, flt))
+    raw, hum = split(site, 0).get((), (ZERO, ZERO))
+    if flt is None:
+        seg_bot = {tuple(d): is_bot(*d, m[V], m[E]) for d, m in site}
+        hum = list(hum)
+        hum[V] = hum[E] = 0.0
+        for d, m in rows(post, body(start, end, ["pagePath"] + SEG)):
+            if seg_bot.get(tuple(d[1:4])):
+                continue
+            if is_bot(*d[1:4], m[V], m[E]):
+                hum[U], hum[S] = max(hum[U] - m[U], 0.0), max(hum[S] - m[S], 0.0)
+            else:
+                hum[V], hum[E] = hum[V] + m[V], hum[E] + m[E]
     return (got[0][1] if got else ZERO), hum, (1 - hum[S] / raw[S] if raw[S] else 0.0)
 
 

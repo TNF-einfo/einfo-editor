@@ -32,7 +32,7 @@ from xml.etree import ElementTree as ET
 import style_check
 
 # The submit binary's version: this is what latest.json on einfo-dist states, and the shell compares against it. The shell's version is the manifest's version; the two are separate
-VERSION = "0.16.0"
+VERSION = "0.17.0"
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
@@ -1020,10 +1020,18 @@ def resolve_hero(parsed, gql):
     same = [p["name"] for p in parsed["pairs"] if p["media"] == first]
     hero = _find_photo(gql, same[0]) if same else None
     if hero is None:
-        todo.append("代表圖（%s）在正文找不到對應的【圖片】→ 缺檔名與圖說，請編輯自行設定 heroImage" % first)
+        todo.append("代表圖（%s）在正文找不到對應的【圖片】→ 缺檔名與圖說，請編輯自行設定 heroImage 與 og image" % first)
     if len(parsed["pre_media"]) > 1:
         todo.append("前置區塊還有 %d 張圖未處理（只取第一張當代表圖）" % (len(parsed["pre_media"]) - 1))
     return hero, todo
+
+
+def hero_fields(hero):
+    """The new draft's hero image, and the same Photo as its OG image (a manuscript has no way to name another one).
+    No hero, neither is set. A Google Doc has no leading block, so its drafts get neither and a person sets both."""
+    if not hero:
+        return {}
+    return {"heroImage": {"connect": {"id": hero["id"]}}, "ogImage": {"connect": {"id": hero["id"]}}}
 
 
 def _load_env():
@@ -1356,13 +1364,12 @@ def submit_parsed(parsed, report, dry_run=False):
     photos, actions, warnings = resolve_photos(parsed, cms.gql_with(headers), headers)
     hero, hero_todo = resolve_hero(parsed, gql)
     if not hero and not hero_todo:     # a Google Doc has no leading block, so the hero image always has to be set by a person
-        hero_todo = ["代表圖請在後台設定（工具沒有設 heroImage）"]
+        hero_todo = ["代表圖與 og image 請在後台設定（工具沒有設 heroImage，og image 也沒有接）"]
     content = build_content(parsed["items"], photos, parsed.get("spans"))
 
     now = datetime.datetime.now(datetime.timezone.utc)
     data = {"title": title, "state": "draft", "publishTime": now.isoformat(), "content": content}
-    if hero:
-        data["heroImage"] = {"connect": {"id": hero["id"]}}
+    data.update(hero_fields(hero))
     if citations:
         data["citations"] = citations
     try:
@@ -1446,7 +1453,7 @@ def _print_report(report):
         for x in _dupe_lines(report["similar"]):
             print("  - " + x)
     if report.get("hero_photo_id"):
-        print("代表圖：Photo " + str(report["hero_photo_id"]))
+        print("代表圖：Photo " + str(report["hero_photo_id"]) + "（og image 也設成同一張）")
     if _part_lines(report):
         print("標籤、分類作者與相關文章：")
         for x in _part_lines(report):

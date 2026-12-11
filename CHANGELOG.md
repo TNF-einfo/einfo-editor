@@ -3,6 +3,36 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/). History before 0.10.0 is kept in a private archive.
 
+## [Unreleased]
+
+## [0.17.0] - 2026-12-11
+
+### Added
+
+- `weekly_newsletter` (read-only): the suggested post list for the weekly newsletter. It takes the posts of the dailies
+  sent since the last weekly (at most 7 days before the send time, Taiwan time, 08:00 on the coming Saturday or today's
+  weekend day when not given), drops the daily briefs (編輯直送), and orders the rest Taiwan news, international news,
+  other, opinion, each group in daily order. Posts of special-issue dailies, posts published after the last daily and
+  posts no longer published are listed apart; English posts and posts in the previous weekly are flagged. It also gives
+  the title and warns when that week already has a weekly. It writes nothing and needs an admin or moderator login.
+
+### Changed
+
+- GA4 weekly numbers (bot rule 2026-12-11): every query counts only e-info.org.tw and www.e-info.org.tw, so the raw
+  figures leave out other subdomains and cloud hosts (5% to 10% of raw views a week in November 2026). The site-wide
+  estimate also drops views whose page's own segment is judged a bot, the rule the top ten pages already used; in the
+  week of 23 November this took about 39,000 views of one heavily botted page off the estimate.
+- A `.docx` submission that sets the hero image now sets the same picture as the draft's OG image. Drafts from a
+  Google Doc still get neither; both are set in the admin as before.
+
+### Fixed
+
+- `cms_login` with `done=true` could not confirm a finished login in Chrome or Edge. A login window that did not quit in
+  time, a window opened less than 20 seconds before, or a read that got no answer were all taken for "not logged in", so
+  the tool either reopened the window or said it was already open. Now `done=true` reads even a window just opened, says
+  why when it cannot confirm the login (and only reopens the window when no login is found), and reads once more after
+  two seconds when the window it just closed left no login behind.
+
 ## [0.16.0] - 2026-12-10
 
 ### Added

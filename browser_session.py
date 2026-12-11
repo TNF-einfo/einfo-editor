@@ -344,8 +344,9 @@ def open_login_window(gql_url):
             "瀏覽器問要不要同步或匯入資料，選不要。登入一次約管一天。" % name)
 
 
-def read_cookie(gql_url):
-    """Returns (cookie value, expiry as epoch seconds); (None, None) if not logged in or expired. The value goes only to the caller; this module neither keeps nor prints it."""
+def read_cookie(gql_url, done=False):
+    """Returns (cookie value, expiry as epoch seconds); (None, None) if not logged in or expired. The value goes only to the caller; this module neither keeps nor prints it.
+    done=True: the person says the login is finished, so a window opened less than JUST_OPENED seconds ago is closed and read too."""
     url = site_url(gql_url)
     name, exe, profile = browser()
     if not profile or not os.path.isdir(profile):
@@ -354,7 +355,7 @@ def read_cookie(gql_url):
         host = urlsplit(url).hostname
         return _pick(_firefox_cookies(profile, host, urlsplit(url).scheme == "https"), host)
     if profile_in_use(profile, name):
-        if opened_ago(profile) < JUST_OPENED:
+        if not done and opened_ago(profile) < JUST_OPENED:
             raise RuntimeError(JUST_OPENED_MSG)
         if not close_login_browser(profile, name):
             raise RuntimeError(IN_USE)

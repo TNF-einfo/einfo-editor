@@ -55,8 +55,15 @@ def _selfcheck():
     def fake(b):
         calls.append(b)
         dims = tuple(d["name"] for d in b["dimensions"])
-        flt = b.get("dimensionFilter", {}).get("filter", {})
-        if dims[:1] == ("pagePath",):
+        fl = b["dimensionFilter"]                         # every query keeps only the two production host names
+        assert fl == M.HOSTS or fl["andGroup"]["expressions"][0] == M.HOSTS, fl
+        user = None if fl == M.HOSTS else fl["andGroup"]["expressions"][1]
+        flt = (user or {}).get("filter", {})
+        if dims == ("pagePath",) + tuple(SEG) and user is None:   # the whole site by page: /node/9 is a bot on its own
+            got = [(["/", "Taiwan", "1920x1080", "desktop"], [300, 40, 1400, 150]),
+                   (["/node/9", "Taiwan", "1920x1080", "desktop"], [100, 20, 50, 50]),
+                   (["/", "Singapore", "1920x1080", "desktop"], [300, 20, 0, 150])]
+        elif dims[:1] == ("pagePath",):
             got = {("pagePath",): [(["/node/7"], [1200, 100, 6000, 900])],
                    ("pagePath",) + tuple(SEG): [(["/node/7", "Taiwan", "1920x1080", "desktop"], [1100, 90, 5900, 800]),
                                                 (["/node/7", "Singapore", "1920x1080", "desktop"], [100, 10, 100, 100])],
@@ -71,7 +78,7 @@ def _selfcheck():
         elif dims in (("pageTitle",), ("sessionSource",)):
             got = [(["A"], [700, 50, 3900, 300]), (["B"], [300, 40, 400, 200])][:b["limit"]]
         else:                                             # (dim, country, resolution, device) for the top values
-            pats = [x["filter"]["stringFilter"] for x in b["dimensionFilter"]["orGroup"]["expressions"]]
+            pats = [x["filter"]["stringFilter"] for x in user["orGroup"]["expressions"]]
             assert [(p["matchType"], p["value"]) for p in pats] == [("CONTAINS", "A"), ("CONTAINS", "B")], pats
             got = [(["A"] + d, m) for d, m in seg[:2]] + [(["B"] + seg[2][0], seg[2][1]), (["AB"] + seg[0][0], seg[0][1])]
         page = got[b["offset"]:b["offset"] + 2]           # pages of two rows, to exercise the paging
@@ -80,12 +87,15 @@ def _selfcheck():
 
     text = site_block(fake, dt.date(2026, 11, 16), dt.date(2026, 11, 22))
     lines = text.split("\n")
-    assert lines[0] == "11/16-11/22" and "暫定規則 2026-12-01 版，本週排除 60% 的工作階段" in lines[1], lines[:2]
-    assert lines[2] == "首頁：50（400）；總瀏覽：1,000（400）；平均參與時間：17 秒（25 秒）", lines[2]
+    # The site estimate also drops /node/9, a bot on its own page inside a human segment: views and engagement from the
+    # human page rows (300, 1400 s), its users and sessions taken off the segment's (60-20, 200-50 of 500 sessions)
+    assert lines[0] == "11/16-11/22" and "暫定規則 2026-12-11 版，本週排除 70% 的工作階段" in lines[1], lines[:2]
+    assert lines[2] == "首頁：50（400）；總瀏覽：1,000（300）；平均參與時間：17 秒（35 秒）", lines[2]
     assert lines[4] == "A　700（400）｜1 分 18 秒（25 秒）" and lines[5] == "B　300（0）｜10 秒（0 秒）", lines[4:6]
     assert lines[7:] == ["來源（瀏覽）", "A 700（400）", "B 300（0）"], lines[7:]
     assert all(b["metrics"] == [{"name": m} for m in MET] for b in calls)
-    assert sum(1 for b in calls if [d["name"] for d in b["dimensions"]] == SEG and "dimensionFilter" not in b) == 2   # paged
+    assert sum(1 for b in calls if [d["name"] for d in b["dimensions"]] == SEG and b["dimensionFilter"] == M.HOSTS) == 2   # paged
+    assert sum(1 for b in calls if [d["name"] for d in b["dimensions"]] == ["pagePath"] + SEG) == 2   # site by page, paged
 
     assert taipei_day("2026-11-15T16:30:00.000Z") == dt.date(2026, 11, 16)
     p = {"id": "7", "title": "T", "publishTime": "2026-11-16T02:00:00.000Z", "otherByline": "",

@@ -555,6 +555,9 @@ def _selfcheck():
             sys.modules["cms"] = old_cms
     d = sent[0]
     assert d["state"] == "draft" and d["title"] == "[TEST] 測試" and rep["draft_id"] == "9" and rep["citations"] == 1, (d["title"], rep)
+    assert "heroImage" not in d and "ogImage" not in d, d          # no hero image, so no OG image either
+    assert sd.hero_fields({"id": "5"}) == {"heroImage": {"connect": {"id": "5"}}, "ogImage": {"connect": {"id": "5"}}}
+    assert sd.hero_fields(None) == {}
     assert [(b["type"], b["text"]) for b in d["citations"]["blocks"]] == [("unordered-list-item", "某報告")], d["citations"]
     assert d["citations"]["entityMap"] == {"0": {"type": "LINK", "mutability": "MUTABLE", "data": {"url": A}}}, d["citations"]
     assert [b["text"] for b in d["content"]["blocks"]] == ["正文一", "後記", "文斜"] and sorted(d["content"]["entityMap"]) == ["0"], d["content"]

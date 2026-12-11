@@ -45,9 +45,15 @@ def _selfcheck():
         assert "password" not in q.lower(), "不准再送帳密登入"
         return Resp({"data": {"authenticatedItem": fake["me"]} if "authenticatedItem" in q else {"ok": 1, "posts": ["p"]}})
 
-    def read(url):
+    def read(url, done=False):           # fake["cookie"]: one answer, or a list of answers in turn; an exception is raised
         reads.append(url)
-        return fake["cookie"]
+        dones.append(done)
+        c = fake["cookie"].pop(0) if isinstance(fake["cookie"], list) else fake["cookie"]
+        if isinstance(c, Exception):
+            raise c
+        return c
+
+    dones = []
 
     def fails(want):
         M._token = None
@@ -67,7 +73,7 @@ def _selfcheck():
     browser_session.profile_in_use = lambda profile, name="Chrome": in_use[0]
     try:
         assert set(TOOLS) == set(SPECS) == {"cms_login", "list_posts", "get_post", "submit_gdoc", "check_similar_photos",
-                                            "get_ga4_report", "get_search_console_report"}, \
+                                            "get_ga4_report", "get_search_console_report", "weekly_newsletter"}, \
             "--tool 的白名單不能悄悄變多"
         listed = tool_list()                   # the tool list the shell reads: one line of JSON, all four with a description and an object-typed Schema
         assert [t["name"] for t in listed] == list(TOOLS) and all(
@@ -76,10 +82,11 @@ def _selfcheck():
         assert [t["name"] for t in listed if t["needs_gdoc_token"]] == ["submit_gdoc", "get_ga4_report", "get_search_console_report"]
         # Annotations: the viewers and reports are read-only; none of them destroys an existing manuscript
         assert [t["name"] for t in listed if t["annotations"].get("readOnlyHint")] == [
-            "list_posts", "get_post", "check_similar_photos", "get_ga4_report", "get_search_console_report"]
+            "list_posts", "get_post", "check_similar_photos", "get_ga4_report", "get_search_console_report", "weekly_newsletter"]
         assert {t["name"]: len(t["google_scopes"]) for t in listed} == {"cms_login": 0, "list_posts": 0, "get_post": 0,
                                                                        "submit_gdoc": 2, "check_similar_photos": 0,
-                                                                       "get_ga4_report": 2, "get_search_console_report": 1}
+                                                                       "get_ga4_report": 2, "get_search_console_report": 1,
+                                                                       "weekly_newsletter": 0}
         assert not any(t["annotations"].get("destructiveHint", True) and not t["annotations"].get("readOnlyHint") for t in listed)
         assert "\n" not in json.dumps(listed, ensure_ascii=False)
         # every tool that returns text written by others says it is not orders; only the login tool returns none
@@ -219,10 +226,26 @@ def _selfcheck():
         # The person says the login is done: the window is closed and the login read (the fake read stands for close-and-read)
         fake["cookie"], fake["me"] = (secret, time.time() + 3600), {"id": "1", "name": "小編"}
         assert cms_login(done=True).startswith("已經登入環資後台（小編）") and len(reads) == n + 1 and opened == [GQL, GQL, GQL]
-        fake["cookie"] = (None, None)                # said done but not logged in: open the window again (here still open: the same reply)
-        assert cms_login(done=True) == "已開" and len(reads) == n + 2
+        assert dones[-1] is True                      # done=True reads even a window opened seconds ago
+        M.DONE_RETRY = 0
+        fake["cookie"] = (None, None)                # said done but no login after two reads: say why, then open the window again
+        out = cms_login(done=True)
+        assert out == "沒確認到登入（%s），所以重開登入視窗。已開" % M.NO_COOKIE and len(reads) == n + 3, out
+        # A: the closing browser had not written the login yet: the second read finds it and no window is reopened
+        fake["cookie"] = [(None, None), (secret, time.time() + 3600)]
+        k = len(opened)
+        assert cms_login(done=True).startswith("已經登入環資後台（小編）") and len(opened) == k
+        # B: the window would not quit, or the read got no answer: say so, and neither reopen nor claim the window is open
+        for err in (browser_session.IN_USE, browser_session.NO_ANSWER):
+            fake["cookie"] = RuntimeError(err)
+            assert cms_login(done=True) == "沒確認到登入：" + err and len(opened) == k
+        fake["cookie"] = (secret, time.time() + 3600)
+        fake["me"] = None                             # a cookie the CMS does not know: reopen, with the reason
+        assert cms_login(done=True).startswith("沒確認到登入（%s）" % M.NOT_KNOWN) and len(opened) == k + 1
+        fake["me"] = {"id": "1", "name": "小編"}
         assert check_args("cms_login", {"done": True}) == {"done": True} and check_args("cms_login", {}) == {"done": False}
     finally:
+        M.DONE_RETRY = 2
         (httpx.post, browser_session.read_cookie, browser_session.open_login_window, browser_session.browser,
          browser_session.profile_in_use, pw) = saved
         if pw is None:
