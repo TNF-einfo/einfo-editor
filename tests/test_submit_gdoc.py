@@ -1,6 +1,8 @@
 """Selftests of submit_gdoc.py, moved out of it (spec 022). The module is M; names it rebinds at run time are always
 read and written as M.<name>, never imported by name."""
+import contextlib
 import gdoc_originals
+import io
 import os
 import einfo_submit as sd
 import sys
@@ -164,6 +166,73 @@ def _selfcheck():
     assert _after_img("20261203 黑熊 PR 圖說：明星黑熊。攝影：某某") == ("20261203 黑熊 PR", "明星黑熊。攝影：某某")
     assert _after_img("20260706 花園 CC_1 一隻天牛正在啃食，葉子都破了") == ("", "20260706 花園 CC_1 一隻天牛正在啃食，葉子都破了")
     assert _after_img("MV Hondius https://commons.example.org/File:a.jpg") == ("", "MV Hondius https://commons.example.org/File:a.jpg")
+    # Fields typed in the image's own paragraph (fake text): a soft line break after the caption, one in front of the image, two
+    # images in one paragraph (the second one's fields in the next paragraph, or each image followed by its own fields). A
+    # paragraph that does not read like that stays as it was: a text with no fields, or a text-less image before the last one
+    mix = lambda *els: {"paragraph": {"paragraphStyle": {"namedStyleType": "NORMAL_TEXT"}, "elements": [
+        {"inlineObjectElement": {"inlineObjectId": e[1:]}} if e.startswith("@") else {"textRun": {"content": e, "textStyle": {}}}
+        for e in els] + [{"textRun": {"content": "\n", "textStyle": {}}}]}}
+
+    def loose(*pars):
+        ids = {x["inlineObjectElement"]["inlineObjectId"]: {} for q in pars for x in q["paragraph"]["elements"] if "inlineObjectElement" in x}
+        return parse_gdoc({"tabs": [{"tabProperties": {"tabId": "t.m", "title": "分頁 9"}, "documentTab": {
+            "body": {"content": [p("主標", bold=True), *pars, p("下一段。")]}, "inlineObjects": ids}}]}, "t.m", "20261209")
+    got = lambda g: ([(x["name"], x["caption"], x["media"]) for x in g["pairs"]], [t for _, t in g["items"] if not t.startswith(("【圖片】", "【圖說】"))])
+    assert got(loose(mix("@a", "\v檔名：甲\v圖說：乙\v"))) == ([("甲", "乙", "a")], ["下一段。"])                      # trailing soft line break
+    assert got(loose(mix("\v", "@a", "\v檔名：甲\v圖說：乙"))) == ([("甲", "乙", "a")], ["下一段。"])                  # a soft line break in front of the image
+    assert got(loose(mix("@a", "\v檔名：甲\v圖說：乙\v", "@b"), p("檔名：丙\v圖說：丁"))) == (
+        [("甲", "乙", "a"), ("丙", "丁", "b")], ["下一段。"])                                                           # the second image's fields in the next paragraph
+    assert got(loose(mix("@a", "\v檔名：甲\v圖說：乙", "@b", "\v檔名：丙\v圖說：丁"))) == (
+        [("甲", "乙", "a"), ("丙", "丁", "b")], ["下一段。"])                                                           # each image followed by its own fields
+    g9 = loose(mix("@a", "\v檔名：甲\v圖說：乙", "@b", "小圖後面接著寫正文。"))                                        # the second text has no fields: all as before
+    assert got(g9) == ([("20261209分頁 9_1", "", "a"), ("20261209分頁 9_2", "", "b")], ["檔名：甲\v圖說：乙小圖後面接著寫正文。", "下一段。"]), got(g9)
+    g9 = loose(mix("@a", "@b", "\v檔名：丙\v圖說：丁"))                                                                 # a text-less image before the last one: as before
+    assert got(g9) == ([("20261209分頁 9_1", "", "a"), ("20261209分頁 9_2", "", "b")], ["檔名：丙\v圖說：丁", "下一段。"]), got(g9)
+    assert got(loose(mix("@a", "小圖後面接著寫正文。"))) == ([("20261209分頁 9_1", "", "a")], ["小圖後面接著寫正文。", "下一段。"])
+    g9 = loose(mix("\v", "@a", "\v編輯備註，不是圖說"))                                                              # a line break in front of the image, then no fields: as before
+    assert got(g9) == ([("20261209分頁 9_1", "", "a")], ["編輯備註，不是圖說", "下一段。"]), got(g9)
+    assert _after_img("\v檔名：甲\v圖說：乙\v") == ("甲", "乙") and _after_img("甲說明\v\v正文") is None   # only a blank line in the middle means body text
+    # The paragraph under an image with no file-name label (fake text): a date-first name in front of the caption label, on the
+    # same line or the line above, is the file name, also after an order number; a note or a sentence there stays in the caption
+    assert got(loose(p("", img="a"), p("20261203 甲 PR_1 圖說：甲說明。攝影：某某"))) == (
+        [("20261203 甲 PR_1", "甲說明。攝影：某某", "a")], ["下一段。"])
+    assert got(loose(p("", img="a"), p("319 20261203乙 CC_2\v圖說：乙說明\v圖片來源：某某"))) == (
+        [("319 20261203乙 CC_2", "乙說明 圖片來源：某某", "a")], ["下一段。"])
+    assert got(loose(p("", img="a"), p("嵌入的圖說：丙說明"))) == ([("20261209分頁 9_1", "嵌入的圖說：丙說明", "a")], ["下一段。"])
+    assert got(loose(p("", img="a"), p("2025年8月，某地 圖說：丁說明"))) == (
+        [("20261209分頁 9_1", "2025年8月，某地 圖說：丁說明", "a")], ["下一段。"])
+    # The name alone in the paragraph under the image and the caption label opening the next one; a stray full stop after the
+    # name; a note in front of a file-name label is not guessed at
+    assert got(loose(p("", img="a"), p("20261203 戊 CC_3"), p("圖說：戊說明"))) == ([("20261203 戊 CC_3", "戊說明", "a")], ["下一段。"])
+    assert got(loose(p("", img="a"), p("20261203 己 PR_05。\v圖說：己說明"))) == ([("20261203 己 PR_05", "己說明", "a")], ["下一段。"])
+    assert got(loose(p("", img="a"), p("(備註)檔名：20261203 庚.jpg"), p("圖說：庚說明"))) == (
+        [("20261209分頁 9_1", "(備註)檔名：20261203 庚.jpg", "a")], ["圖說：庚說明", "下一段。"])
+    # Body text with the image typed at its end (fake text): the fields right after the image, in the same paragraph or the
+    # next one (also "檔名：X 圖說：Y" on one line), go to the image and the image follows the text; with no fields after it
+    # the paragraph stays as before (image first, the text and whatever follows in the body)
+    order = lambda g: [t for _, t in g["items"]]
+    g10 = loose(mix("第一段正文。", "@a", "\v20261203 辛 CC_1 圖說：辛說明"))
+    assert order(g10) == ["第一段正文。", "【圖片】20261203 辛 CC_1", "【圖說】辛說明", "下一段。"], order(g10)
+    g10 = loose(mix("第一段正文。", "@a"), p("檔名：壬 圖說：壬說明"))
+    assert order(g10) == ["第一段正文。", "【圖片】壬", "【圖說】壬說明", "下一段。"], order(g10)
+    g10 = loose(mix("第一段正文。", "@a"), p("20261203 癸 PR"), p("圖說：癸說明"))
+    assert order(g10) == ["第一段正文。", "【圖片】20261203 癸 PR", "【圖說】癸說明", "下一段。"], order(g10)
+    g10 = loose(mix("第一段正文。", "@a"), p("第二段正文，不是圖說。"))
+    assert order(g10) == ["【圖片】20261209分頁 9_1", "第一段正文。", "第二段正文，不是圖說。", "下一段。"], order(g10)
+    g10 = loose(mix("第一段正文。", "@a", "\v小圖後面的備註"))
+    assert order(g10) == ["【圖片】20261209分頁 9_1", "第一段正文。\v小圖後面的備註", "下一段。"], order(g10)
+    # Fields typed after the image in its own paragraph, a blank line, then body text (fake text): the image takes the fields,
+    # the text stays in the body; a date-first name with a stray full stop in the image's own paragraph is read as the name
+    g10 = loose(mix("@a", "\v檔名：子\v圖說：子說明\v\v小標不介入"), p("小標下面的正文，比較長，是一整段完整的句子。"))
+    assert got(g10) == ([("子", "子說明", "a")], ["小標不介入", "小標下面的正文，比較長，是一整段完整的句子。", "下一段。"]), got(g10)
+    assert _after_img("\v20261203 丑 PR_05。\v圖說：丑說明") == ("20261203 丑 PR_05", "丑說明")
+    assert _after_img("20261203 辰 PR_1 圖說：圖說：辰說明") == ("20261203 辰 PR_1", "辰說明")      # the caption label typed twice
+    # Two field groups in one paragraph (fake text): each group is read on its own, so the first file name is never lost;
+    # with no image they stay in the body as written, with an image above it takes the first group
+    g11 = loose(p("第一段正文。"), p("檔名：寅\v圖說：寅說明\v檔名：卯\v圖說：卯說明"))
+    assert order(g11) == ["第一段正文。", "檔名：寅", "圖說：寅說明", "檔名：卯", "圖說：卯說明", "下一段。"], order(g11)
+    assert got(loose(p("", img="a"), p("檔名：寅\v圖說：寅說明\v檔名：卯\v圖說：卯說明"))) == (
+        [("寅", "寅說明", "a")], ["檔名：卯", "圖說：卯說明", "下一段。"])
     # Hidden text (fake text): white and 1 pt text stay and are reported, white text on a dark cell is not; bidirectional controls,
     # tag characters, zero-width spaces and the BOM are dropped and counted, the zero-width joiner of an emoji is kept and noted.
     # A file name the reporter wrote that holds a sentence is noted; a default name stays quiet even when the tab title has a comma
@@ -556,6 +625,13 @@ def _selfcheck():
             sys.modules["cms"] = old_cms
     d = sent[0]
     assert d["state"] == "draft" and d["title"] == "[TEST] 測試" and rep["draft_id"] == "9" and rep["citations"] == 1, (d["title"], rep)
+    # The report times the steps it ran (this tab has no byline plan, so no 分類作者); the command line prints them on one line
+    assert list(rep["timings"]) == ["上傳圖片", "建草稿", "相似度檢查", "標籤", "相關文章"], rep["timings"]
+    assert all(isinstance(v, float) for v in rep["timings"].values()), rep["timings"]
+    shown = io.StringIO()
+    with contextlib.redirect_stdout(shown):
+        sd._print_report(dict(rep, file="f", title="t", timings={"讀文件": 1.24, "上傳圖片": 30.0}))
+    assert "各步驟耗時（秒）：讀文件 1.2、上傳圖片 30.0\n" in shown.getvalue(), shown.getvalue()
     assert "heroImage" not in d and "ogImage" not in d, d          # no hero image, so no OG image either
     assert sd.hero_fields({"id": "5"}) == {"heroImage": {"connect": {"id": "5"}}, "ogImage": {"connect": {"id": "5"}}}
     assert sd.hero_fields(None) == {}
@@ -1034,11 +1110,12 @@ def _selfcheck_originals_choice():
 
     def fake_submit_parsed(parsed, report, dry_run):
         calls.append("dry" if dry_run else "draft")
-        return {"warnings": [], "todo": []}
+        report["warnings"], report["todo"] = [], []         # the real one returns the report it was given, timings and all
+        return report
     try:
         mod["load_images"], sd.submit_parsed = fake_load, fake_submit_parsed
         sd._load_env, sys.modules["cms"] = (lambda: None), fake_cms
-        gdoc_originals.swap = lambda *a: calls.append("swap") or ["改用原檔"]
+        gdoc_originals.swap = lambda *a: calls.append("swap") or a[4].update({"下載原檔並壓縮": 0.2}) or ["改用原檔"]   # a[4]: timings
         os.environ["GDOC_ACCESS_TOKEN"] = "t"
         for name, doc_ in (("with images", with_img), ("no images", tab(head, {}))):
             mod["fetch"] = lambda url, d=doc_: (d, "t.x", (["7_MCP測試"], "x"))
@@ -1051,13 +1128,17 @@ def _selfcheck_originals_choice():
                 except RuntimeError as e:
                     assert str(e) == NO_DRIVE_SCOPE and "doc_images" in NO_DRIVE_SCOPE and "gdoc_login" in NO_DRIVE_SCOPE and not calls, calls
                 # a dry run is not stopped, checks no login and says it does not look for originals (the image has a Drive link to go by)
-                assert submit("u", dry_run=True)["originals"] == [gdoc_originals.DRY] and calls == ["dry"], calls
+                out = submit("u", dry_run=True)
+                assert out["originals"] == [gdoc_originals.DRY] and calls == ["dry"] and list(out["timings"]) == ["讀文件"], (calls, out)
                 calls.clear()
                 out = submit("u", doc_images=True)                                   # the person said to go on with the doc's images
                 assert calls == ["login", "load", "draft"] and out["originals"] == ["照你的要求，這次用文件裡的圖，沒有去找交稿區原圖"], (calls, out)
+                assert list(out["timings"]) == ["讀文件", "下載文件內的圖"], out["timings"]      # no search: no originals step listed
                 calls.clear()
                 os.environ["GDOC_SCOPES"] += " " + gdoc_originals.DRIVE_READ
-                assert submit("u")["originals"] == ["改用原檔"] and calls == ["login", "load", "swap", "draft"], calls
+                out = submit("u")
+                assert out["originals"] == ["改用原檔"] and calls == ["login", "load", "swap", "draft"], calls
+                assert list(out["timings"]) == ["讀文件", "下載文件內的圖", "下載原檔並壓縮"], out["timings"]       # swap fills in its own steps
             else:
                 assert submit("u")["originals"] == ["改用原檔"] and calls == ["login", "load", "swap", "draft"], calls   # no images: nothing to stop for
                 calls.clear()

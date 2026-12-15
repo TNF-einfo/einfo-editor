@@ -184,6 +184,21 @@ def _selfcheck():
         assert any("name contains '20261203巨木 賴某攝_1'" in q for q in seen["q"])        # the written name, as written
         assert any("vnd.google-apps.folder" in q and "name contains '1203'" in q for q in seen["q"])     # the date folders
         assert not any("OUT" in q or "oA" in q for q in seen["q"]) and not {"oA", OLNK, "oC"} & set(seen["full"] + seen["thumbs"])
+        assert not any("壓到" in x for x in lines), lines          # no original is over the upload limit: nothing to say about size
+        # An original over the upload limit says how far it was compressed, in the words the upload uses; the two steps are timed
+        reset()
+        raw = len(fulls["A"])
+        M.sd.MAX_BYTES, timed = raw * 9 // 10, {}               # a limit the file is just over: quality drops, the size in pixels stays
+        try:
+            lines = swap(parsed("a"), H, scopes, "ROOT", timed)
+        finally:
+            M.sd.MAX_BYTES = 2_000_000
+        got = re.search(r"，原 ([\d.]+) MB 壓到 ([\d.]+) MB；文件裡 2048×1365）", lines[0])
+        assert got and got.group(1) == "%.1f" % (raw / 1e6) and float(got.group(2)) * 1e6 <= raw * 9 // 10 + 5e4, (raw, lines)
+        assert list(timed) == ["找原檔", "下載原檔並壓縮"] and all(isinstance(v, float) for v in timed.values()), timed
+        timed.clear()
+        swap(parsed("a"), H, "x", "ROOT", timed)                    # no scope: nothing is searched or downloaded, nothing is timed
+        assert not timed, timed
         # A link to a file outside the root is dropped, and the date folders hold nothing like the picture: the copy stays, and the report says so
         reset()
         q = parsed("b", sources={"kix.b": "https://lh3.google.com/u/0/d/%s=w2048" % OLNK})
