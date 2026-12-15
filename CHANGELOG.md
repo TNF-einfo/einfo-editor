@@ -5,6 +5,48 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [0.19.2] - 2026-12-15
+
+### Added
+
+- The `submit_gdoc` report has a new field `timings`, the seconds each step took (one decimal): reading the document,
+  downloading the document's images, searching Drive for the originals, downloading and compressing the originals,
+  uploading images, creating the draft, the similar-image check, tags, related posts, and, for a byline, looking up the
+  authors and attaching the section, categories and authors. A step that was not reached is not listed, so a dry run
+  lists only the read; tags or related posts skipped for lack of time show about 0 seconds, and their notes say why.
+  A `.docx` submission has it too, with the read and the steps after it. The command-line report prints them on one
+  line. No step, its order or a time budget changed. The tool description tells the host not to relay `timings` unless
+  the user asks why it was slow.
+
+### Fixed
+
+- The `originals` line of the `submit_gdoc` report now says when an original from the submission folder was over the
+  2 MB upload limit and was compressed, in the same words as the image field: 「原 X MB 壓到 Y MB」. Before, the
+  line gave only the pixel sizes, and the compression went unreported, because the original is re-encoded under the
+  limit when it is swapped in, so the upload step saw a file already small enough. An original within the limit that
+  is only re-encoded to rotate it upright and drop its EXIF is still not annotated.
+- `submit_gdoc`'s fallback parse (a tab with no 「標題：」) now reads the 「檔名：」 and 「圖說：」 typed in the same paragraph
+  as an image in three more layouts. Before, the image kept an automatic file name and an empty caption, and the field
+  lines stayed in the body. The layouts are: a soft line break after the caption, a soft line break in front of the
+  image, and one paragraph holding two images, with the second image's fields either in the next paragraph or right
+  after that image. A paragraph whose text is not labeled fields (for example body text after a small inline image) is
+  read as before.
+- `submit_gdoc`'s fallback parse reads an image's file name and caption in more layouts, so fewer 「檔名：」 and
+  「圖說：」 lines are left in the draft body and fewer images keep an automatic file name:
+  - a date-first file name in front of 「圖說：」 with no 「檔名：」 label, on the same line or the line above, under the
+    image or in its own paragraph; before, the name went into the caption;
+  - that name alone in the paragraph under the image, with 「圖說：」 opening the next paragraph;
+  - an image typed at the end of a body paragraph, with its fields right after it in the same paragraph or the next one;
+    the image now follows that text in the draft instead of going ahead of it;
+  - fields in the image's own paragraph followed by a blank line and body text, which stays in the body;
+  - 「檔名：X 圖說：Y」 on one line in the paragraph under an image;
+  - 「圖說：」 typed twice in a row.
+
+  A paragraph with two field groups and no image used to lose its first file name and join the two captions; both
+  groups now stay in the body as written. A name in front of 「圖說：」 is read only when it starts with a date or looks
+  like a file name and holds no sentence stop or web address; fields with an editor's note or a link written in
+  front of them, and fields that are not right after an image, are left as before.
+
 ## [0.19.1] - 2026-12-11
 
 0.19.0 was built but never published, so this is the first release after 0.18.0 and also carries every change listed

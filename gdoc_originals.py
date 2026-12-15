@@ -232,22 +232,24 @@ class _Drive:
         return out
 
 
-def swap(parsed, headers, scopes, root):
+def swap(parsed, headers, scopes, root, timings=None):
     """Replace the downloaded copies in parsed["zip"] with originals from the tree under root; returns report lines.
-    Any failure keeps the copies: the originals only improve quality, they never block a submission."""
+    Any failure keeps the copies: the originals only improve quality, they never block a submission.
+    timings: a dict that gets the seconds spent searching Drive and downloading the originals (the report's timings)."""
     from PIL import Image
     if not parsed["zip"]:
         return []
     if DRIVE_READ not in scopes.split():
         return [NO_SCOPE]
     try:
-        return _swap(parsed, headers, root, Image)
+        return _swap(parsed, headers, root, Image, {} if timings is None else timings)
     except Exception as e:
         return ["找交稿區原圖時出錯（%s），這次用文件裡的圖" % type(e).__name__]
 
 
-def _swap(parsed, headers, root, Image):
+def _swap(parsed, headers, root, Image, timings):
     import httpx
+    t0 = time.monotonic()
     copies = {}
     for m, data in parsed["zip"].items():
         im = Image.open(io.BytesIO(data))
@@ -332,22 +334,28 @@ def _swap(parsed, headers, root, Image):
         r = httpx.get(FILES + "/" + f["id"], params={"alt": "media", **COMMON}, headers=headers, timeout=180,
                       follow_redirects=True)
         r.raise_for_status()
-        return clean(r.content)
+        return clean(r.content) + (len(r.content),)      # plus the original's own size: clean() re-encodes it and the size is lost
 
+    timings["找原檔"] = round(time.monotonic() - t0, 1)
+    t1 = time.monotonic()
     with ThreadPoolExecutor(max_workers=sd.upload_workers()) as ex:      # the originals too, up to 3 at once
         got = list(ex.map(fetch, [f for *_, f in picked]))
+    if picked:
+        timings["下載原檔並壓縮"] = round(time.monotonic() - t1, 1)
     for (m, w, h, f), res in zip(picked, got):
         if res is None:
             late[:] = [LATE]
             continue
-        data, ext = res
+        data, ext, raw = res
         up = Image.open(io.BytesIO(data))
         if up.width * up.height <= w * h:          # squeezed under the upload limit it is no sharper than the copy
             continue
         new[m] = (os.path.splitext(m)[0] + ext, data)
         parsed.setdefault("original_names", {})[new[m][0]] = os.path.splitext(f["name"])[0]
-        lines.append("「%s」改用交稿區原檔 %s（原檔 %d×%d，上傳 %d×%d；文件裡 %d×%d）"
-                     % ((names.get(m, m), f["name"]) + size(f) + (up.width, up.height, w, h)))
+        # Over the upload limit: say so, in _upload_photo's words (its own note never shows: clean() already brought it under)
+        note = "，原 %.1f MB 壓到 %.1f MB" % (raw / 1e6, len(data) / 1e6) if raw > sd.MAX_BYTES else ""
+        lines.append("「%s」改用交稿區原檔 %s（原檔 %d×%d，上傳 %d×%d%s；文件裡 %d×%d）"
+                     % ((names.get(m, m), f["name"]) + size(f) + (up.width, up.height, note, w, h)))
     if new:
         parsed["zip"] = type(parsed["zip"])(new.get(k, (k, v)) for k, v in parsed["zip"].items())
         ren = {k: v[0] for k, v in new.items()}

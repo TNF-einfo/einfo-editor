@@ -49,7 +49,7 @@ SUBHEAD = ("＃", "#")
 # Leading annotation lines used by the fallback parse (not part of the body), and the two fields after an image in the reader-friendly layout
 META = re.compile(r"^(文|放在其他欄位)[:：]")
 NAME = re.compile(r"^檔名\s*[:：]\s*")
-CAP = re.compile(r"^(?:圖說|圖片說明)\s*[:：]\s*")
+CAP = re.compile(r"^(?:(?:圖說|圖片說明)\s*[:：]\s*)+")      # "圖說：圖說：" typed twice is one label
 # New submission-folder layout: guide and edit-log sections up front, then "【圖片】（file name）" and "【圖說】caption" lines under each image
 GUIDE = re.compile(r"^\d{0,2}\s*(?:外電|專欄)?(使用守則|編輯紀錄)\s*(?:[:：]|$)")      # "3編輯紀錄：" (list number glued on), "外電編輯紀錄" with no colon
 MARK = re.compile(r"^【(圖片|檔名|圖說)】\s*(.*)$")      # 【檔名】 is how some reporters write 【圖片】
@@ -479,6 +479,20 @@ def _segments(par):
     return out
 
 
+def _img_groups(par):
+    """[[image id, the text piece right after it or None]] for a paragraph that starts with an image; [] when real text comes
+    first or there is no image. A piece of only line breaks is no text, so a soft line break in front of the first image is skipped."""
+    out = []
+    for seg in _segments(par):
+        if seg[0] == "img":
+            out.append([seg[1], None])
+        elif seg[1].strip():
+            if not out:
+                return []
+            out[-1][1] = seg
+    return out
+
+
 def _par_text(par):
     """The paragraph's text (images skipped), stripped, with its spans."""
     text, spans = "", []
@@ -685,11 +699,16 @@ def _after_img(text):
     lines = [s.strip() for s in text.split("\v")]
     while lines and not lines[0]:
         lines.pop(0)
+    n = len(lines)
+    while lines and not lines[-1]:          # a soft line break after labeled fields is not a blank line before body text
+        lines.pop()
     if not lines or "" in lines or MARK.match(lines[0]):
         return None
-    f = _img_fields("\v".join(lines))
+    f = _img_fields("\v".join(lines)) or _name_cap("\v".join(lines))
     if f:
         return f[0], f[1] or ""
+    if len(lines) < n:                      # unlabeled text with a line break after it stays body text, as before
+        return None
     m = CAP_IN.search(lines[0])
     if m and FILE_LIKE.search(lines[0][:m.start()].strip()):      # "20261203 黑熊 PR 圖說：..." on one line
         lines[0:1] = [lines[0][:m.start()].strip(), lines[0][m.start():]]
@@ -699,6 +718,57 @@ def _after_img(text):
         return lines[0], ((f[1] or "") if f else rest)
     if FILE_LIKE.search(lines[0]) or text.startswith("\v") or gdoc_originals.CREDIT.search(text):
         return "", "\v".join(lines)
+    return None
+
+
+DATE_NAME = re.compile(r"^(?:\d{1,3}\s+)?\d{4}")      # the team's file names start with a date ("20261203 黑熊", "2026 超載日"), at times after an order number
+
+
+def _name_cap(text):
+    """The paragraph under an image written "file name 圖說：caption", or the name on its own line and "圖說：caption" on the next,
+    with no file-name label -> (file name, caption); None when the text in front of the caption label is not shaped like a file
+    name (a note, a sentence), when nothing follows the label, or when body text follows a blank line."""
+    first, _, more = text.partition("\v")
+    m = CAP_IN.search(first)
+    name, cap = (first[:m.start()], first[m.start():] + "\v" + more) if m else (first, more)
+    name = name.strip().rstrip("。.").rstrip()          # "..._05。" with a stray full stop is still a name
+    if (not (DATE_NAME.match(name) or FILE_LIKE.search(name)) or SENTENCE.search(name) or re.search(r"檔名\s*[:：]", name)
+            or not CAP.match(cap.strip())):
+        return None
+    f = _img_fields(cap.strip())
+    return (name, f[1]) if f[1] and not f[2] else None
+
+
+def _post_fields(text):
+    """Fields typed right after an image: labeled ones (_img_fields) or a name and caption as _name_cap reads them ->
+    (file name, caption, body text after a blank line); None when the text does not read as fields or the caption label has
+    nothing after it."""
+    f = _img_fields(text)
+    if f:
+        return None if f[1] is None else f[:3]
+    nc = _name_cap(text)
+    return nc and nc + ("",)
+
+
+def _fields_at(paras, i):
+    """Does paras[i] open an image's fields (a file-name or caption label, or a name and caption _name_cap_at reads)?"""
+    p = paras[i] if i < len(paras) else None
+    return bool(p and not p["objs"] and not p.get("table")
+                and (NAME.match(p["det"]) or CAP.match(p["det"]) or _name_cap_at(paras, i)))
+
+
+def _name_cap_at(paras, i):
+    """(file name, caption, paragraphs used) read by _name_cap from paras[i], or from a file-name line in paras[i] and the
+    caption label opening paras[i + 1]; None otherwise."""
+    p, q = paras[i], paras[i + 1] if i + 1 < len(paras) else None
+    if p["objs"] or p.get("table") or p["head"]:
+        return None
+    nc = _name_cap(p["det"])
+    if nc:
+        return nc + (1,)
+    if q and "\v" not in p["det"] and not q["objs"] and not q.get("table") and CAP.match(q["det"]):
+        nc = _name_cap(p["det"] + "\v" + q["det"])
+        return nc and nc + (2,)
     return None
 
 
@@ -984,19 +1054,59 @@ def _loose_paragraphs(dtab, warnings):
                 if "inlineObjectElement" in e]
         style = par.get("paragraphStyle", {}).get("namedStyleType", "")
         f = _img_fields(det) if "\v" in det and not objs else None
-        if f:                     # the two fields written in one paragraph with a soft line break: split into two paragraphs, which are then read by the per-paragraph rules below
+        cut = bool(f)
+        while f:                # the two fields written in one paragraph with a soft line break: split into two paragraphs, which are then read by the per-paragraph rules below
+            lines = det.split("\v")         # a second file-name label starts the next group: read it on its own, so its name never overwrites the first
+            nxt = next((j for j in range(1, len(lines)) if NAME.match(lines[j].strip())), None)
+            f = _img_fields("\v".join(lines[:nxt])) if nxt else f
+            more = "\v".join(lines[nxt:]) if nxt else ""
+            rest = "\v".join(x for x in (f[2], more) if x)
             # With an empty chip in the text the fields were read from det, so positions no longer match: carry no styles from this paragraph
-            rest_sp = _split_rest(text, f[2], sp, warnings) if det == text else _give_up(text, sp, warnings, "檔名與圖說", True)
-            paras += [{"text": t, "det": t, "objs": [], "bullet": False, "head": False, "spans": s2} for t, s2 in
-                      (("檔名：" + f[0] if f[0] else "", []), ("" if f[1] == "" else "圖說：" + (f[1] or ""), []),
-                       (f[2], rest_sp)) if t]
+            rest_sp = _split_rest(text, rest, sp, warnings) if det == text else _give_up(text, sp, warnings, "檔名與圖說", True)
+            paras += [{"text": t, "det": t, "objs": [], "bullet": False, "head": False, "spans": []} for t in
+                      ("檔名：" + f[0] if f[0] else "", "" if f[1] == "" else "圖說：" + (f[1] or "")) if t]
+            text, det, sp = rest, rest, rest_sp
+            f = _img_fields(det) if more and not f[2] else None
+        if cut:
+            if text:
+                paras.append({"text": text, "det": text, "objs": [], "bullet": False, "head": False, "spans": sp})
             continue
+        head = _all_bold(par) or style == "TITLE" or style.startswith("HEADING_")
+        whole = {"text": text, "det": det, "objs": objs, "bullet": "bullet" in par, "head": head, "spans": sp, "img_text": None}
+        segs = _segments(par) if text and det == text and len(objs) == 1 else []
+        k = next((j for j, s in enumerate(segs) if s[0] == "img"), 0)
+        pre = _trim(segs[k - 1][1], _merge(segs[k - 1][2])) if k else ("", [])
+        post = _trim(segs[k + 1][1], _merge(segs[k + 1][2])) if 0 < k + 1 < len(segs) else ("", [])
+        pf = _post_fields(post[0]) if post[0] else None
+        # The paragraphs this one may be cut into, which only _loose_body does, so the title and front matter still see one
+        # paragraph with an image: body text with the image typed at its end and the fields right after the image, in the same
+        # paragraph or perhaps the next one (tail_wait: cut only if the next paragraph holds them); or an image with its fields,
+        # a blank line, then body text
+        body = [dict(whole, text=pre[0], det=pre[0], objs=[], spans=pre[1])] if pre[0] else []
+        if pre[0] and (pf and not pf[2] or not post[0]):
+            whole["tail"] = body + [dict(whole, text=post[0], det=post[0], bullet=False, head=False, spans=post[1], img_text=pf[:2])
+                                    if pf else dict(whole, text="", det="", bullet=False, head=False, spans=[], fields_only=True)]
+            whole["tail_wait"] = not pf
+        elif pf and pf[2] and post[0].endswith(pf[2]):
+            at = len(post[0]) - len(pf[2])
+            fields = post[0][:at].rstrip()
+            rest, rest_sp = _sub(post[0], post[1], at, len(post[0]), warnings)      # a span across the cut is reported here
+            whole["tail"] = body + [
+                dict(whole, text=fields, det=fields, bullet=False, head=False, spans=_sub(post[0], post[1], 0, at, _Warnings())[1],
+                     img_text=pf[:2]),
+                dict(whole, text=rest, det=rest, objs=[], head=False, spans=rest_sp)]
         if text or objs:
-            segs = _segments(par)
-            one = len(objs) == 1 and len(segs) == 2 and segs[0][0] == "img"      # one image first, then text
-            paras.append({"text": text, "det": det, "objs": objs, "bullet": "bullet" in par,
-                          "head": _all_bold(par) or style == "TITLE" or style.startswith("HEADING_"), "spans": sp,
-                          "img_text": _after_img(segs[1][1]) if one and det == text else None})
+            groups = _img_groups(par) if det == text else []      # images first, each with the text typed right after it
+            reads = [t and _after_img(t[1]) for _, t in groups]
+            labeled = [bool(r and _img_fields(t[1].strip())) for r, (_, t) in zip(reads, groups)]     # the text reads as 檔名／圖說 fields
+            if len(groups) > 1 and all(t for _, t in groups[:-1]) and all(f for f, (_, t) in zip(labeled, groups) if t):
+                for (oid, t), r in zip(groups, reads):      # several images, each followed by its own fields: one paragraph per image, as if typed so
+                    t, tsp = _trim(t[1], _merge(t[2])) if t else ("", [])
+                    paras.append({"text": t, "det": t, "objs": [oid], "bullet": False, "head": False, "spans": tsp, "img_text": r})
+                continue
+            # With a line break in front of the image only the fields count: any other text there stays body text, as before
+            first = len(groups) == 1 and (labeled[0] or _segments(par)[0][0] == "img")
+            paras.append(dict(whole, img_text=reads[0] if first else None))
     # New layout (this function only runs for a tab with no title label): a plain paragraph with an image marker line, or the guide section first (after any annotation lines)
     lead = next((p for p in paras if not META.match(p["det"])), None)
     new = bool(lead and re.match(r"^使用守則\s*[:：]", lead["det"])) or any(
@@ -1190,6 +1300,9 @@ def _loose_body(paras, new, day, tab_title, objects, warnings, todo):
     guessed, after_img, prev_short, in_refs = [], False, False, False  # subheading guesses; the line just under an image (a caption); the line before was a single line; past a references heading
     while i < len(paras):
         p = paras[i]
+        if p.get("tail") and not p.get("nocap") and (not p.get("tail_wait") or _fields_at(paras, i + 1)):
+            paras[i:i + 1] = p["tail"]            # the paragraph cut where its image's fields begin and end (_loose_paragraphs)
+            p = paras[i]
         i += 1
         had_img, i0, after_img, prev_short = after_img, i, False, prev_short and not p.get("table")
         if p.get("table"):
@@ -1200,7 +1313,7 @@ def _loose_body(paras, new, day, tab_title, objects, warnings, todo):
             n_img += 1
             name, cap = "%s%s_%d" % (day, tab_title, n_img), ""
             marked = i < len(paras) and MARK.match(paras[i]["det"])
-            if (new or marked) and not p["det"] and len(p["objs"]) == 1:      # up to two marker lines under the image, in either order, either may be missing
+            if (new or marked) and not p["det"] and len(p["objs"]) == 1 and not p.get("fields_only"):      # up to two marker lines under the image, in either order, either may be missing
                 got = {}
                 while len(got) < 2 and i < len(paras) and not paras[i]["objs"] and not paras[i].get("table"):
                     m = MARK.match(paras[i]["det"])
@@ -1213,21 +1326,33 @@ def _loose_body(paras, new, day, tab_title, objects, warnings, todo):
                 name = (_unparen(got.get("圖片", "")) or name).replace("\v", " ")
                 cap = got.get("圖說", "").replace("\v", " ")
             elif not p["det"] and len(p["objs"]) == 1 and not p.get("nocap"):          # only a paragraph holding a single image looks ahead for a file name and caption
+                one = None                        # "檔名：X 圖說：Y" on one line: the caption is read with the name
                 if i < len(paras) and NAME.match(paras[i]["det"]):
-                    name = NAME.sub("", paras[i]["det"]).strip() or name
-                    _report(paras[i]["text"], paras[i]["spans"], warnings, "檔名", True)
+                    f = _img_fields(paras[i]["det"])
+                    name, one = f[0] or name, f[1]
+                    _report(paras[i]["text"], paras[i]["spans"], warnings, "檔名與圖說" if one else "檔名", True)
                     i += 1
                 nxt = paras[i] if i < len(paras) else None
-                if nxt and CAP.match(nxt["det"]):
+                if one:
+                    cap = one
+                elif nxt and CAP.match(nxt["det"]):
                     cap, i = CAP.sub("", nxt["det"]).strip(), i + 1
                     _report(nxt["text"], nxt["spans"], warnings, "圖說", True)
                     if not cap and i < len(paras):                # the caption label alone on a line, with the caption in the next paragraph
                         cap, i = paras[i]["det"], i + 1
                         _report(paras[i - 1]["text"], paras[i - 1]["spans"], warnings, "圖說", True)
                 elif nxt and nxt["det"] and not nxt["objs"] and not nxt.get("table") and not nxt["head"]:
-                    cap, i = nxt["det"].replace("【圖說】", "").strip(), i + 1
-                    _report(nxt["text"], nxt["spans"], warnings, "圖說", True)
-                    warnings.append("第 %d 張圖用圖下面那段當圖說：「%s」" % (n_img, cap[:30]))
+                    nc = _name_cap_at(paras, i)
+                    if nc:
+                        name, cap, used = nc
+                        for q in paras[i:i + used]:
+                            _report(q["text"], q["spans"], warnings, "檔名與圖說", True)
+                        i += used
+                        warnings.append("第 %d 張圖用圖下面%s當檔名與圖說：「%s」" % (n_img, "那段" if used == 1 else "兩段", name[:30]))
+                    elif not p.get("fields_only"):        # an image cut off the end of body text takes fields only, never a plain paragraph
+                        cap, i = nxt["det"].replace("【圖說】", "").strip(), i + 1
+                        _report(nxt["text"], nxt["spans"], warnings, "圖說", True)
+                        warnings.append("第 %d 張圖用圖下面那段當圖說：「%s」" % (n_img, cap[:30]))
             elif p.get("img_text"):               # the file name or caption typed after the image in its own paragraph
                 fname, cap = p["img_text"]
                 name, in_par = fname.replace("\v", " ") or name, True
@@ -1392,11 +1517,13 @@ def load_images(parsed):
 def submit(url, dry_run=False, doc_images=False):
     """doc_images=True goes on with the copies inside the Google Doc without looking for the originals (spec 016)."""
     sd.start_call()                                  # spec 018's time budget for tags counts from here
-    doc, tab_id, where = fetch(url)
-    parsed = parse_gdoc(doc, tab_id)
+    timings = {}                                     # step name -> seconds, shown in the report (sd.timed)
+    with sd.timed(timings, "讀文件"):
+        doc, tab_id, where = fetch(url)
+        parsed = parse_gdoc(doc, tab_id)
     report = {"file": "%s（分頁：%s）" % (doc.get("title"), parsed["tab_title"]), "doc_id": doc.get("documentId"),
               "tab_id": tab_id, "title": parsed["title"], "title_candidates": parsed["title_candidates"],
-              "meta": {}, "images": [], "similar": [], "warnings": [], "todo": [], "draft_id": None}
+              "meta": {}, "images": [], "similar": [], "warnings": [], "todo": [], "draft_id": None, "timings": timings}
     if not parsed["title"]:
         report["warnings"].append("找不到「標題：」那一行與候選標題，不猜。這個分頁用到的段落樣式：%s"
                                   % "、".join(parsed["styles_seen"]))
@@ -1416,12 +1543,13 @@ def submit(url, dry_run=False, doc_images=False):
         sd._load_env()
         import cms
         cms.auth_headers()                         # a dead CMS login stops here, not after the downloads and the originals search
-        load_images(parsed)
+        with sd.timed(timings, "下載文件內的圖"):
+            load_images(parsed)
         if doc_images:
             originals = ["照你的要求，這次用文件裡的圖，沒有去找交稿區原圖"] * bool(parsed["zip"])
         else:
             originals = gdoc_originals.swap(parsed, {"Authorization": "Bearer " + os.environ["GDOC_ACCESS_TOKEN"]},
-                                            scopes, REPORT_FOLDER)         # spec 016, the wider root of spec 021
+                                            scopes, REPORT_FOLDER, timings)         # spec 016, the wider root of spec 021
     gdoc_originals.name_defaults(parsed)               # images without a written file name get the original's name or the caption's credit
     plan = parsed["byline_plan"] = byline_plan(*where, parsed["byline_line"], parsed["column"])     # spec 019
     if plan:

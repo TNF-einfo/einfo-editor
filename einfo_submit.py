@@ -16,6 +16,7 @@ Exceptions outside the format (tables, several hero images, image count not matc
 **never guessed**; they are listed in the report for manual handling.
 An image whose caption has no credit is still uploaded, and the report reminds the editor to fill it in in the back end.
 """
+import contextlib
 import datetime
 import hashlib
 import json
@@ -32,7 +33,7 @@ from xml.etree import ElementTree as ET
 import style_check
 
 # The submit binary's version: this is what latest.json on einfo-dist states, and the shell compares against it. The shell's version is the manifest's version; the two are separate
-VERSION = "0.19.1"
+VERSION = "0.19.2"
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
@@ -1229,7 +1230,9 @@ def submit(path, dry_run=False):
     before anything is actually written. It is deliberately an environment variable rather than a tool parameter, so **the AI path cannot change it**; only a person can switch it on.
     """
     path = resolve_path(path)              # a bare file name works too; none found or several matched is explained right here
-    parsed = parse_docx(path)
+    timings = {}
+    with timed(timings, "讀文件"):
+        parsed = parse_docx(path)
     report = {
         "file": path,                      # print which file was actually used, so the user can check at a glance
         "title": parsed["title"],
@@ -1239,6 +1242,7 @@ def submit(path, dry_run=False):
         "warnings": [],
         "todo": [],
         "draft_id": None,
+        "timings": timings,
     }
     if not parsed["title"]:
         # A bare "not found" message leaves people and other AIs guessing style names and editing the manuscript.
@@ -1258,6 +1262,15 @@ CALL_START = time.monotonic()   # the binary runs once per call; start_call() re
 def start_call():
     global CALL_START
     CALL_START = time.monotonic()
+
+
+@contextlib.contextmanager
+def timed(timings, step):
+    """Add the seconds the block takes to timings[step], one decimal (the report's `timings`: step name -> seconds).
+    A step that does not run is not listed; one that runs twice (the author lookup and attach) adds up."""
+    t = time.monotonic()
+    yield
+    timings[step] = round(timings.get(step, 0) + time.monotonic() - t, 1)
 
 
 def _short_err(e):
@@ -1496,16 +1509,19 @@ def submit_parsed(parsed, report, dry_run=False):
             "拒絕寫入：endpoint 看起來是正式站（%s）。確認要對正式站上稿再跑 "
             "`python einfo_submit.py <檔> --prod`，或在環境設 EINFO_ALLOW_PROD=1。" % cms.GQL)
     headers = cms.auth_headers()           # read once; every upload thread shares it instead of rereading the cookie
+    timings = report.setdefault("timings", {})
     top, rows, removed = _byline_at_top(parsed), None, None
     if top is not None:                    # spec 019 §9: the byline line leaves the body only when every name on it has one author
         try:
-            rows = find_authors(gql, parsed["byline_plan"]["people"])
+            with timed(timings, "查作者"):
+                rows = find_authors(gql, parsed["byline_plan"]["people"])
         except Exception:
             pass                           # the line stays; attach_byline asks again and reports what went wrong
         if rows is not None and all(sum(r["name"].endswith(n) for r in rows) == 1 for _, n in parsed["byline_plan"]["people"]):
             removed = parsed["byline_plan"]["line"]
             parsed = _without(parsed, {top}, parsed["items"], parsed.get("spans") or {})
-    photos, actions, warnings = resolve_photos(parsed, cms.gql_with(headers), headers)
+    with timed(timings, "上傳圖片"):
+        photos, actions, warnings = resolve_photos(parsed, cms.gql_with(headers), headers)
     hero, hero_todo = resolve_hero(parsed, gql)
     if not hero and not hero_todo:     # a Google Doc has no leading block, so the hero image always has to be set by a person
         hero_todo = ["代表圖與 og image 請在後台設定（工具沒有設 heroImage，og image 也沒有接）"]
@@ -1517,8 +1533,9 @@ def submit_parsed(parsed, report, dry_run=False):
     if citations:
         data["citations"] = citations
     try:
-        created = gql("mutation($d: PostCreateInput!){ createPost(data:$d){ id title state } }",
-                      {"d": data})["createPost"]
+        with timed(timings, "建草稿"):
+            created = gql("mutation($d: PostCreateInput!){ createPost(data:$d){ id title state } }",
+                          {"d": data})["createPost"]
     except Exception as e:
         new = sum(1 for a in actions if a.get("action") == "新上傳")
         if not new:
@@ -1536,14 +1553,18 @@ def submit_parsed(parsed, report, dry_run=False):
         if any(a.get("watermark_existing") for a in actions):     # marked, but the picture already carries the logo: left as it is, for the editor to check
             report["watermark_existing"] = [a["name"] for a in actions if a.get("watermark_existing")]
     # Check only newly uploaded images: existing ones were matched earlier
-    report["similar"] = check_duplicates(
-        gql, [a["photo_id"] for a in actions if a.get("action") == "新上傳"])
+    with timed(timings, "相似度檢查"):
+        report["similar"] = check_duplicates(
+            gql, [a["photo_id"] for a in actions if a.get("action") == "新上傳"])
     report["hero_photo_id"] = hero["id"] if hero else None
-    report["tags"] = attach_tags(gql, created["id"], title + "\n" + "\n".join(b.get("text", "") for b in content["blocks"]), cms)
+    with timed(timings, "標籤"):
+        report["tags"] = attach_tags(gql, created["id"], title + "\n" + "\n".join(b.get("text", "") for b in content["blocks"]), cms)
     # Related posts before the byline: they have a time budget and the byline has none, so they get the earlier clock
-    report["related"] = attach_related(gql, created["id"], report["tags"]["attached"], cms)
+    with timed(timings, "相關文章"):
+        report["related"] = attach_related(gql, created["id"], report["tags"]["attached"], cms)
     if parsed.get("byline_plan"):
-        report["byline"] = attach_byline(gql, created["id"], parsed["byline_plan"], cms, rows=rows)
+        with timed(timings, "分類作者"):
+            report["byline"] = attach_byline(gql, created["id"], parsed["byline_plan"], cms, rows=rows)
         if removed:
             report["byline"]["removed"] = ["內文第一段的署名「%s」已從內文拿掉" % removed]
             if not report["byline"]["attached"]:       # the connect failed after the line had left the body
@@ -1611,6 +1632,8 @@ def _print_report(report):
         print("標籤、分類作者與相關文章：")
         for x in _part_lines(report):
             print("  - " + x)
+    if report.get("timings"):
+        print("各步驟耗時（秒）：" + "、".join("%s %.1f" % kv for kv in report["timings"].items()))
     for label, key in (("⚠️ 警告", "warnings"), ("編輯待補", "todo")):
         if report.get(key):
             print(label + "：")

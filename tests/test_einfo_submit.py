@@ -249,7 +249,9 @@ def _selfcheck():
     got = dict(Counter(b["type"] for b in build_content(p["items"], {})["blocks"]))
     assert got == {"unstyled": 6, "header-three": 3, "unordered-list-item": 3}, got
     # Image bytes never enter the report or any context
-    assert "base64" not in json.dumps(submit(tpl, dry_run=True), ensure_ascii=False)
+    dry = submit(tpl, dry_run=True)
+    assert "base64" not in json.dumps(dry, ensure_ascii=False)
+    assert list(dry["timings"]) == ["讀文件"], dry["timings"]       # the .docx path times its read too; a dry run ran nothing else
     # Rule from real manuscripts: pair only when marker count equals image count
     assert _pair_images([("p", "【圖片】a"), ("p", "【圖說】攝影：x")], [])[0]["media"] is None
     # Heading level: when the styleId is not Heading2 it must be recognized by style name;
