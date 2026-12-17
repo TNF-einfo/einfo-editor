@@ -946,7 +946,7 @@ def parse_gdoc(doc, tab_id, day=None):
             out.append((kind, v))
             continue
         name = shots[v][0]
-        if name in seen:                          # resolve_photos looks images up by name: a second image with the same name would reuse the first
+        if name in seen:                          # one name per picture in the draft: resolve_photos would otherwise rename the second on upload
             warnings.append("檔名「%s」重複，第 %d 張改叫「%s（%d）」" % (name, v + 1, name, v + 1))
             name = "%s（%d）" % (name, v + 1)
         seen.add(name)

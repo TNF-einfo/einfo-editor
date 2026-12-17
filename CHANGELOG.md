@@ -5,6 +5,39 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-17
+
+### Added
+
+- A pHash or same-name candidate whose file differs from the upload is still used when it is the same picture in
+  another compression (spec 032, stage 1; #94). Up to 3 candidates, oldest first, are compared with Pillow only: both
+  are brought to the smaller long edge (at most 1024 px), and the picture counts as the same when the colour
+  difference at 64 px is at most 0.5 and no 8 px block differs by more than 10. Only a site file of at most 2 MB, with
+  a long edge at least the upload's and the same aspect ratio (within 0.2%), is downloaded, in pieces that stop at
+  2 MB. A failed download skips that candidate; after 15 seconds of the image step nothing more is compared and the
+  report says so. The report names the Photo used and its size. Not compared, so uploaded and pointed out as before:
+  another resolution of the same picture (resampling changes edges more than a changed small figure does), a file
+  with transparency or an EXIF rotation, and an image that gets the watermark.
+
+- The check for a photo already on the site finds it when the site's pHash differs from the tool's in the bits that
+  nearly tie with the median. It asks for the tool's value and the 15 values that flip the 4 nearest bits, and still
+  reuses a Photo only when its file is byte for byte the one it would upload (#90).
+- A Photo with the same name is reused only when it keeps the same file. A same-name Photo with another file is no
+  longer put into the draft: the image uploads under a free name such as `name（2）`, and the report names the
+  existing Photo. Images without a file in the document are still matched by name alone (#92).
+- The hero image uses the Photo chosen for the same picture in the body, so a renamed upload is used there too.
+
+### Changed
+
+- Shell 0.16.0 (the installer only; the submit program stays 0.19.2, so no binary is released with it). It accepts
+  submit program 0.19.2 or newer, so a fresh install or a cleared cache cannot be pushed back to an older signed
+  version. Shells 0.12.0 and newer keep working with the current submit program, and `shell_latest` in `latest.json`
+  still names 0.12.0, so they do not yet get the reminder to reinstall.
+- The install preview lists `check_similar_photos`, `weekly_newsletter` and `proofread_post` next to the other tools.
+  The host already lists the real tools from the submit program; only the preview was missing them.
+- The ChatGPT section of the installer's README says to press "Paste anyway" when PowerShell warns about pasting
+  several lines.
+
 ## [0.19.2] - 2026-12-15
 
 ### Added
