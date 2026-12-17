@@ -14,7 +14,7 @@ ChatGPT 的沙箱寫不進 `%USERPROFILE%\.codex`（Mac 是 `~/.codex`），你�
 1. 先確定這個 .mcpb 在使用者電腦上的完整路徑。你手上的可能只是上傳的副本，不知道就請使用者在檔案上按右鍵選「複製路徑」
    （Mac：按住 Option 再按右鍵，選「拷貝為路徑名稱」）貼給你。Windows 複製來的路徑前後有雙引號，填的時候拿掉。
 2. 把下面對應系統的整段指令給使用者，把「這裡換成 .mcpb 的完整路徑」換成那個路徑、兩邊的單引號留著
-   （路徑本身有單引號：Windows 寫成兩個 `''`，Mac 寫成 `'\''`），請他整段貼到自己開的 PowerShell（Mac 是「終端機」）按 Enter。
+   （路徑本身有單引號：Windows 寫成兩個 `''`，Mac 寫成 `'\''`），請他整段貼到自己開的 PowerShell（Mac 是「終端機」）按 Enter（PowerShell 跳出貼上多行文字的警告時，按「仍要貼上」）。
    指令會把檔案解開到 `.codex` 底下的 `einfo-editor`（已經有就整個換掉），並在 config.toml 加入或換掉 `[mcp_servers.einfo_editor]`
    這兩段，其他設定不動；找不到或解不開 .mcpb 就停下來，原本的安裝與設定都不動。
 

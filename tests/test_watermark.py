@@ -403,7 +403,7 @@ def _selfcheck_alt():
 
 def _selfcheck_upload():
     """Only a marked picture gets other bytes, the pHash look-up sees the same bytes as the upload, and the report says what happened."""
-    saved = (M._upload_photo, M._find_photo, M._same_photo)
+    saved = (M._upload_photo, M._find_photo, M._same_photo, M._same_named)
     env = os.environ.get("EINFO_UPLOAD_WORKERS")
     os.environ["EINFO_UPLOAD_WORKERS"] = "1"
     sent, seen, reads, looked = {}, {}, [], []
@@ -424,9 +424,16 @@ def _selfcheck_upload():
     def same(gql, z, media, ph):
         seen[media] = z.read(media)
         return ({"id": "SAME"}, "note") if media == "r1" else (None, None)
+
+    def named(gql, z, media, name, ph=None):      # #92: a same-name Photo counts only when it keeps the bytes the upload would send
+        if name != "old":
+            return None, None, None
+        seen[media] = z.read(media)
+        return {"id": "OLD"}, {"id": "OLD"}, None
     try:
         M._upload_photo, M._same_photo = upload, same
         M._find_photo = lambda gql, name: {"id": "OLD"} if name == "old" else None
+        M._same_named = named
         watermark.process = lambda data, left=False: (looked.append(1), real_process(data, left))[1]
         mk = lambda i, name, media, wm: {"idx": i, "name": name, "caption": "攝影：x", "media": media, **({"watermark": True} if wm else {}),
                                          **({"watermark_left": True} if wm == "left" else {})}
@@ -435,7 +442,7 @@ def _selfcheck_upload():
                   "body_media": ["j1", "j2", "j3", "a1", "d1", "r1", "j4"], "zip": Zip()}
         photos, actions, warnings = M.resolve_photos(parsed, None)
     finally:
-        M._upload_photo, M._find_photo, M._same_photo = saved
+        M._upload_photo, M._find_photo, M._same_photo, M._same_named = saved
         watermark.process = real_process
         if env is None:
             os.environ.pop("EINFO_UPLOAD_WORKERS")
@@ -444,14 +451,16 @@ def _selfcheck_upload():
     assert sent["marked"] != src and sent["marked"] == watermark.apply(src) and seen["j1"] == sent["marked"], "the look-up sees what is uploaded"
     assert reads.count("j1") == 1, "the look-up and the upload read the file once between them"
     assert sent["plain"] == src and seen["j2"] == src, "no marker, no change: the bytes are the ones in the document"
-    assert [a.get("watermark") for a in actions] == [True, None, None, None, None, True, True], actions
+    # old matched by name and by its bytes, which were the watermarked ones: the Photo used carries the mark
+    assert [a.get("watermark") for a in actions] == [True, None, True, None, None, True, True], actions
+    assert "old" not in sent and seen["j3"] == watermark.apply(src) and actions[2]["action"] == "既有", actions[2]
     assert sent["left"] == watermark.apply(src, left=True) and [bool(a.get("watermark_left")) for a in actions] == [False] * 6 + [True], actions
-    assert any("沒有重傳，所以沒加浮水印：old" in w for w in warnings), warnings
+    assert not any("沒加浮水印" in w for w in warnings), warnings
     assert any("浮水印沒加上" in w and "moving" in w for w in warnings) and sent["moving"] == anim, warnings
     # a marked picture that already has the logo goes up as it is, with a warning and its own flag; only marked pictures are looked at
     assert sent["had"] == done and actions[4].get("watermark_existing") and not actions[4].get("watermark"), actions[4]
     assert any("已經有環資浮水印，沒有再壓" in w and "had" in w for w in warnings), warnings
-    assert len(looked) == 5, "marked, moving, had, reused and left were read for marking; plain was not, old was found by name: %d" % len(looked)
+    assert len(looked) == 6, "marked, old, moving, had, reused and left were read for marking; plain was not: %d" % len(looked)
     # reused from the site: the site's file is only taken when it is byte for byte the watermarked file the look-up was shown, so the flag is true
     assert "reused" not in sent and seen["r1"] == watermark.apply(src) and actions[5]["action"] == "既有（站上同一張）", (sent.keys(), actions[5])
 

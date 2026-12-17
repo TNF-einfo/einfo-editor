@@ -33,7 +33,7 @@ from xml.etree import ElementTree as ET
 import style_check
 
 # The submit binary's version: this is what latest.json on einfo-dist states, and the shell compares against it. The shell's version is the manifest's version; the two are separate
-VERSION = "0.19.2"
+VERSION = "0.20.0"
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
@@ -703,13 +703,22 @@ def _find_photo(gql, name):
     return rows[0] if rows else None
 
 
-def phash(data):
-    """The site's pHash of an image file, 16 hex digits (spec 024): upright by EXIF, grey, 32x32 BILINEAR, the 2-D DCT-II
-    unscaled, its top-left 8x8 against their median (mean of the 32nd and 33rd), row by row. It matched the site's stored
-    value on all six photos tried. A pHash match only finds candidates: grey low frequencies are shared by a colour photo
-    and its black-and-white version, or by a chart and its corrected year (_same_photo then compares the files).
-    None when a coefficient sits at the median (flat or mirror-symmetric pictures): rounding decides such a bit, and
-    rounding differs between implementations (they agree to about 1e-12), so the hash cannot be matched."""
+PHASH_FLIP = 4          # bits nearest the median that may come out the other way on the site (#90): 2**4 = 16 values a query
+PHASH_TIE = 1e-9        # this close to the median (share of the coefficient range), a coefficient ties exactly: a zero of a symmetric picture
+
+
+def phash_candidates(data):
+    """The values the site's pHash of an image file can take, 16 hex digits each (spec 024): upright by EXIF, grey, 32x32
+    BILINEAR, the 2-D DCT-II unscaled, its top-left 8x8 against their median (mean of the 32nd and 33rd), row by row.
+    The first is this computation; the others flip every combination of the PHASH_FLIP bits nearest the median (#90).
+    The two middle coefficients are always equally far from the median, and in the 12-17 production check 13 of 14
+    photos had them under 1e-3 of the range away. That close, the site's arithmetic can put them the other way round:
+    Photo 143189 sat 2 bits from the value computed here, its two coefficients about 4e-5 of the range from the median.
+    A pHash match only finds candidates: grey low frequencies are shared by a colour photo and its black-and-white
+    version, or by a chart and its corrected year (_same_photo then compares the files).
+    Empty when more than PHASH_FLIP coefficients tie exactly with the median (flat or mirror-symmetric pictures): the
+    flips cannot cover them, so the hash cannot be matched. Near ties beyond the flipped bits are still looked up: a miss
+    there costs only an upload."""
     from io import BytesIO
     from PIL import Image, ImageOps
     with Image.open(BytesIO(data)) as im:
@@ -719,14 +728,37 @@ def phash(data):
     d = [sum(cos[k][y] * rows[y][j] for y in range(32)) for k in range(8) for j in range(8)]
     mid = sorted(d)
     ref = (mid[31] + mid[32]) / 2
-    if any(abs(v - ref) <= 1e-9 * (abs(mid[0]) + abs(mid[-1])) for v in d):
-        return None
-    return "%016x" % int("".join("1" if v > ref else "0" for v in d), 2)
+    near = sorted(range(64), key=lambda i: abs(d[i] - ref))
+    if abs(d[near[PHASH_FLIP]] - ref) <= PHASH_TIE * (abs(mid[0]) + abs(mid[-1])):
+        return []
+    h = int("".join("1" if v > ref else "0" for v in d), 2)
+    flips = [1 << (63 - i) for i in near[:PHASH_FLIP]]
+    return ["%016x" % (h ^ sum(f for j, f in enumerate(flips) if m >> j & 1)) for m in range(1 << PHASH_FLIP)]
 
 
-SAME_SEL = PHOTO_SEL + " stored: imageFile{ filesize url }"    # an alias, so the draft's image entity never carries them
+def phash(data):
+    """This computation of the site's pHash (the first of phash_candidates), or None when it cannot be matched."""
+    return (phash_candidates(data) or [None])[0]
+
+
+SAME_SEL = PHOTO_SEL + " stored: imageFile{ filesize url width height }"    # an alias, so the draft's image entity never carries them
 SAME_USED = ("站上 Photo %s「%s」跟這張是同一個檔案，直接引用、沒有重傳；文章裡的圖說照文件，後台這張照片的名稱與說明"
              "是舊的、工具不改，可點開核對：%s")
+SAME_PICTURE = ("站上 Photo %s「%s」跟這張是同一張圖的另一個檔案（站上 %d×%d），直接引用、沒有重傳；文章裡的圖說照文件，"
+                "後台這張照片的名稱與說明是舊的、工具不改，請點開核對：%s")
+# spec 032 stage 1: after the byte check, a candidate may still be the same picture in another file (in practice another
+# compression of the same size). Both are brought to the smaller long edge, up to PICTURE_SIDE, and compared pixel by pixel.
+# The spec's first thresholds (mean 2.5, 32-pixel blocks 10) let +5% saturation and a changed small word through; these
+# two measures keep them apart (spec 032 section 3)
+PICTURE_TONE = 0.5        # largest mean difference (0-255, all channels) with both at PICTURE_LOW pixels: a colour shift
+PICTURE_LOW = 64
+PICTURE_BLOCK = 10        # largest mean difference of one channel in the worst PICTURE_GRID-pixel block: a changed word
+PICTURE_GRID = 8
+PICTURE_SIDE = 1024
+PICTURE_ASPECT = 0.002    # aspect ratios further apart than this are another crop: never compared
+PICTURE_TRIES = 3         # candidates compared per image, the oldest first
+PICTURE_BUDGET = 15       # seconds from the start of the image step; after that nothing more is compared
+PICTURE_LATE = "比對站上的圖超過 %d 秒，後面的圖沒有比，照常上傳" % PICTURE_BUDGET
 SAME_LIKE = ("站上 Photo %s 的 pHash 跟這張相同，但不是同一個檔案（可能是同一張照片的另一個版本，也可能是很像的另一張），"
              "照傳這張；要改用站上那張，請到後台核對後換：%s")
 PHASH_OFF = "站方的 pHash 不能拿來查（%s），這次沒找站上相同的照片，照常上傳"
@@ -741,17 +773,16 @@ def _same_photo(gql, z, media, ph):
     is a path on the site's own host (seen on the test site, 12-09).
     A query the site refuses for pHash sets ph["off"]; another error skips only this image; a lost login goes up."""
     import cms
-    import httpx
     try:
         up = shrink(z.read(media))[0]      # the bytes an upload sends, and the site keeps
-        h = phash(up)
+        hs = phash_candidates(up)
     except Exception:                      # not an image Pillow reads: the upload says so
         return None, None
-    if h is None:                          # a hash that rounding decides: never looked up
+    if not hs:                             # a hash that rounding decides: never looked up
         return None, None
-    try:
-        rows = gql("query($h: String!){ photos(where:{phash:{equals:$h, mode:insensitive}}, orderBy:{id:asc}, take:20){ "
-                   + SAME_SEL + " } }", {"h": h})["photos"]
+    try:                                   # `in` without mode: the form the production site answered on 12-17
+        rows = gql("query($h: [String!]){ photos(where:{phash:{in:$h}}, orderBy:{id:asc}, take:20){ "
+                   + SAME_SEL + " } }", {"h": hs})["photos"]
     except cms.LoginExpired:
         raise
     except RuntimeError as e:
@@ -760,20 +791,217 @@ def _same_photo(gql, z, media, ph):
         return None, None
     if not rows:
         return None, None
-    look = lambda p: (p.get("resized") or {}).get("w800") or (p.get("resized") or {}).get("original") or ""
-    rows = sorted(rows, key=lambda p: int(p["id"]) if str(p["id"]).isdigit() else float("inf"))     # the oldest first
+    rows = _oldest_first(rows)
+    p, picture = _holding(rows, up, _picture_state(z, ph))
+    if p:
+        return p, _used_note(p, picture)
+    return None, SAME_LIKE % (rows[0]["id"], _look(rows[0]))
+
+
+def _used_note(p, picture):
+    """The report's note on a Photo used instead of an upload: the same file, or the same picture in another, of the
+    size `picture` (width, height) as downloaded."""
+    if picture:
+        return SAME_PICTURE % (p["id"], p.get("name") or "", picture[0], picture[1], _look(p))
+    return SAME_USED % (p["id"], p.get("name") or "", _look(p))
+
+
+def _look(p):
+    """A link to look at a Photo: its w800, else its full file."""
+    return (p.get("resized") or {}).get("w800") or (p.get("resized") or {}).get("original") or ""
+
+
+def _oldest_first(rows):
+    return sorted(rows, key=lambda p: int(p["id"]) if str(p["id"]).isdigit() else float("inf"))
+
+
+def _src(p):
+    """The full address of the file a Photo keeps, or "" (imageFile.url is a path on the site's host)."""
+    src = (p.get("resized") or {}).get("original") or (p.get("stored") or {}).get("url") or ""
+    return src if re.match(r"https?://", src) else ""
+
+
+def _holding(rows, up, ph=None):
+    """(Photo of rows to use for `up`, False) when it keeps the very file, (Photo, its (width, height)) when it keeps the
+    same picture in another file, or (None, False). rows are selected with SAME_SEL, oldest first.
+    First the oldest whose kept file is byte for byte `up`: only a file of the same size is downloaded. Then, with ph
+    (resolve_photos' state, holding the deadline), spec 032: the oldest of the first PICTURE_TRIES that may hold the same
+    picture in another file (_may_be_same) and does (_same_picture). A download or decode that fails skips that row only
+    (a saving is lost, never a wrong picture used)."""
+    import cms
+    import httpx
+    got = {}
     for p in rows:
-        s = p.get("stored") or {}
-        src = (p.get("resized") or {}).get("original") or s.get("url") or ""
-        if not (re.match(r"https?://", src) and s.get("filesize") == len(up)):    # another size cannot be the same bytes
+        src = _src(p)
+        if not (src and (p.get("stored") or {}).get("filesize") == len(up)):    # another size cannot be the same bytes
             continue
         try:
             r = httpx.get(src, headers={"User-Agent": cms.UA}, timeout=60, follow_redirects=True)
-        except Exception:                  # only a saving is lost: this candidate is skipped and the image uploads
+        except Exception:
             continue
         if r.status_code == 200 and r.content == up:
-            return p, SAME_USED % (p["id"], p.get("name") or "", look(p))
-    return None, SAME_LIKE % (rows[0]["id"], look(rows[0]))
+            return p, False
+        if r.status_code == 200:
+            got[p["id"]] = r.content       # the same size, other bytes: the picture check needs no second download
+    if ph is None:
+        return None, False
+    try:
+        mine = _picture_size(up)
+    except Exception:
+        return None, False
+    if mine is None:
+        return None, False
+    tries = [p for p in rows if _may_be_same(p, mine)][:PICTURE_TRIES]
+    for p in tries:
+        if time.monotonic() >= ph["until"]:    # the clock checked before each download, as gdoc_originals does
+            ph["late"] = True
+            break
+        data = None
+        try:
+            data = got.get(p["id"]) or _fetch_small(_src(p), ph["until"])
+            size = _picture_size(data) if data else None
+            # the record may be out of date: the file as downloaded is held to the same limits
+            if size and len(data) <= MAX_BYTES and max(size) >= max(mine) and _same_picture(up, data):
+                return p, size
+        except Exception:
+            pass
+        if data is None and time.monotonic() >= ph["until"]:    # this download was cut off by the clock: say so
+            ph["late"] = True
+            break
+    return None, False
+
+
+def _fetch_small(url, until):
+    """The file at url when it is at most MAX_BYTES and arrives before `until` (a time.monotonic deadline), else None.
+    Read in pieces, so a file bigger than its record said is dropped early, and a slow server holds the run at most one
+    read timeout (min(30 s, the time left at the start)) past the budget."""
+    import cms
+    import httpx
+    left = until - time.monotonic()
+    if left <= 0:
+        return None
+    with httpx.stream("GET", url, headers={"User-Agent": cms.UA}, timeout=min(30, left), follow_redirects=True) as r:
+        if r.status_code != 200:
+            return None
+        buf = bytearray()
+        for piece in r.iter_bytes():
+            buf += piece
+            if len(buf) > MAX_BYTES or time.monotonic() >= until:
+                return None
+        return bytes(buf)
+
+
+def _picture_size(data):
+    """(width, height) of an image file that can be compared pixel for pixel, or None. Not compared: a file with
+    transparency (alpha, or a transparent palette colour), whose hidden pixels RGB would not show, and a file with an EXIF
+    rotation, which the site may show another way than this tool. Reads the header only."""
+    from io import BytesIO
+    from PIL import Image
+    with Image.open(BytesIO(data)) as im:
+        if im.mode.endswith(("A", "a")) or "transparency" in im.info or im.getexif().get(0x0112, 1) != 1:
+            return None
+        return im.size
+
+
+def _may_be_same(p, mine):
+    """What a Photo's record says before any download (spec 032): its file is at most MAX_BYTES (decision 3: a cited
+    picture stays around 2 MB, like an upload); its long edge is at least this upload's (a smaller one would lower the
+    draft's quality); the ratio of its long and short edges is within PICTURE_ASPECT of this one's (another crop is
+    never compared). Only the edges' ratio is checked here; the downloaded file is checked as it is."""
+    s = p.get("stored") or {}
+    w, h, size = s.get("width"), s.get("height"), s.get("filesize")
+    if not (_src(p) and all(isinstance(v, int) and v > 0 for v in (w, h, size))) or size > MAX_BYTES:
+        return False
+    if max(w, h) < max(mine):
+        return False
+    return abs(max(w, h) / min(w, h) / (max(mine) / min(mine)) - 1) <= PICTURE_ASPECT
+
+
+def _picture(data, side):
+    """An image file in RGB, decoded no smaller than side x side where it can (a JPEG decodes at 1/2 to 1/8)."""
+    from io import BytesIO
+    from PIL import Image
+    with Image.open(BytesIO(data)) as im:
+        if im.format in ("JPEG", "MPO"):
+            im.draft("RGB", (side, side))
+        return im.convert("RGB")
+
+
+def picture_diff(a_data, b_data):
+    """spec 032: (tone, worst block), both 0-255, of two image files brought to the smaller long edge (at most
+    PICTURE_SIDE): tone is the mean difference over all pixels and channels once both are brought down to PICTURE_LOW
+    pixels, and block the largest mean of one channel in a PICTURE_GRID-pixel block (a whole number). None when the
+    aspect ratios are more than PICTURE_ASPECT apart, or either file is not compared (_picture_size).
+    Recompression noise is small and spreads, so it averages out at PICTURE_LOW; a colour change does not; a changed
+    word or number stays in one block."""
+    from PIL import Image, ImageChops, ImageStat
+    sa, sb = _picture_size(a_data), _picture_size(b_data)
+    if not (sa and sb):
+        return None
+    (aw, ah), (bw, bh) = sa, sb
+    if abs((aw / ah) / (bw / bh) - 1) > PICTURE_ASPECT:
+        return None
+    side = min(max(aw, ah), max(bw, bh), PICTURE_SIDE)
+    size = (side, max(1, round(side * ah / aw))) if aw >= ah else (max(1, round(side * aw / ah)), side)
+    a = _picture(a_data, side).resize(size, Image.BOX)
+    b = _picture(b_data, side).resize(size, Image.BOX)
+    block = max(hi for lo, hi in ImageChops.difference(a, b).reduce(PICTURE_GRID).getextrema())   # a pixel per block
+    low = (PICTURE_LOW, max(1, round(PICTURE_LOW * size[1] / size[0]))) if size[0] >= size[1] else \
+        (max(1, round(PICTURE_LOW * size[0] / size[1])), PICTURE_LOW)
+    tone = sum(ImageStat.Stat(ImageChops.difference(a.resize(low, Image.BOX), b.resize(low, Image.BOX))).mean) / 3
+    return tone, block
+
+
+def _same_picture(a_data, b_data):
+    m = picture_diff(a_data, b_data)
+    return m is not None and m[0] <= PICTURE_TONE and m[1] <= PICTURE_BLOCK
+
+
+SAME_NAME = ("站上已有同名的 Photo %s，但比對不出跟這張是同一個檔案，這張改名「%s」上傳；要用站上那張，請到後台核對後換：%s")
+
+
+def _same_named(gql, z, media, name, ph=None):
+    """#92: the Photos named `name` are used only when one keeps the very file this upload would send (the oldest such),
+    or, spec 032, the same picture in another file; so an image replaced under the same name, or another article's
+    photo with a generic name, is never taken for this one. Returns (that Photo or None, the oldest Photo of that name
+    or None, the report's note for a picture match or None). A file that is not an image is not looked up: the upload
+    refuses it under the name the document gave."""
+    if image_type(z.read(media)) is None:
+        return None, None, None
+    rows = gql("query($n: String!){ photos(where:{name:{equals:$n}}, orderBy:{id:asc}, take:20){ " + SAME_SEL + " } }",
+               {"n": name})["photos"]
+    if not rows:
+        return None, None, None
+    rows = _oldest_first(rows)
+    try:
+        up = shrink(z.read(media))[0]
+    except Exception:                      # Pillow reads the header but not the picture: the upload refuses it
+        return None, None, None
+    p, picture = _holding(rows, up, _picture_state(z, ph))
+    return p, rows[0], (_used_note(p, picture) if picture else None)
+
+
+def _picture_state(z, ph):
+    """ph for _holding's picture check, or None to skip it: an image that gets the watermark (spec 025) is used from the
+    site only when the site keeps those very bytes, since a thin white logo on a light corner can stay under the
+    thresholds and the report would then say the mark is on a picture that has none."""
+    return None if getattr(z, "mark", False) else ph
+
+
+def _free_name(gql, name, reserved, lock):
+    """`name（n）` with the smallest n from 2 that is neither in `reserved` (this document's names and the ones already
+    picked in this run) nor the name of a Photo on the site; it is added to `reserved` under `lock`, so an image of this
+    document, run in another thread, never gets the same name (submit_gdoc names a repeated name the same way)."""
+    n = 1
+    while True:
+        n += 1
+        new = "%s（%d）" % (name, n)
+        with lock:
+            if new in reserved:
+                continue
+            reserved.add(new)
+        if _find_photo(gql, new) is None:
+            return new
 
 
 _SHRUNK = {}            # (sha1, limit) -> result for the last few files shrunk: spec 024 shrinks a file before its upload does
@@ -927,7 +1155,8 @@ def upload_workers():
 
 
 def _resume_hint(e, uploaded):
-    """A failure after some images were already uploaded: say that calling again resumes (resolve_photos reuses any image found by name and does not re-upload)."""
+    """A failure after some images were already uploaded: say that calling again resumes (resolve_photos reuses an image
+    the site already keeps, found by name or pHash and checked byte for byte, and does not re-upload it)."""
     why = (str(e) or type(e).__name__)[:200]
     return "（%s）。已經傳上去的 %d 張圖不會重傳：等網路或登入恢復後，對同一份文件再叫一次，會接著傳。" % (why, uploaded)
 
@@ -952,7 +1181,10 @@ def resolve_photos(parsed, gql, headers=None):
     workers = upload_workers()
     lock, stop, uploaded = threading.Lock(), threading.Event(), [0]
     zlock = threading.Lock()
-    ph = {"off": None}                     # spec 024: why the site cannot be asked by pHash, once it said so
+    # spec 024: why the site cannot be asked by pHash, once it said so; spec 032: when picture checks stop, and whether
+    # one was left out for that
+    ph = {"off": None, "until": time.monotonic() + PICTURE_BUDGET, "late": False}
+    reserved = {p["name"] for p in pairs}  # #92: names a renamed upload must not take (guarded by `lock`)
 
     class _Zip:                            # one ZipFile object is not safe to read from several threads at once
         def __init__(self, mark=False, left=False):
@@ -981,16 +1213,22 @@ def resolve_photos(parsed, gql, headers=None):
             pair = pairs[k]
             z = _Zip(pair.get("watermark"), pair.get("watermark_left"))
             try:
-                photo = _find_photo(gql, pair["name"])
-                action, note, same = "既有", None, None
+                action, note, same, taken = "既有", None, None, None
+                if pair["media"] is None:          # no file to compare: the name alone, as before
+                    photo = _find_photo(gql, pair["name"])
+                else:                              # #92: a same-name Photo only when it keeps this very file or picture
+                    photo, taken, same = _same_named(gql, z, pair["media"], pair["name"], ph)
                 if photo is None and pair["media"] is not None and not stop.is_set() and not ph["off"]:
                     photo, same = _same_photo(gql, z, pair["media"], ph)      # spec 024, before any upload
                     action = "既有（站上同一張）"
                 if photo is None and pair["media"] is not None and not stop.is_set():
-                    photo, note = _upload_retry(gql, z, pair["media"], pair["name"], pair["caption"], headers, stop)
+                    name = _free_name(gql, pair["name"], reserved, lock) if taken else pair["name"]
+                    photo, note = _upload_retry(gql, z, pair["media"], name, pair["caption"], headers, stop)
                     with lock:
                         uploaded[0] += 1
                     action = "新上傳"
+                    if taken:                      # said after the pHash note: that one names a picture like this one
+                        same = "；".join(filter(None, [same, SAME_NAME % (taken["id"], name, _look(taken))]))
                 elif photo is None and pair["media"] is not None:
                     break                  # stopped after the lookup: send nothing more
             except Exception as e:
@@ -1046,23 +1284,28 @@ def resolve_photos(parsed, gql, headers=None):
             actions.append({"name": pair["name"], "action": "留佔位（無法配對圖檔）"})
             continue
         if pair.get("watermark"):          # spec 025: say what became of each mark, so no picture is left to guess
-            if action == "既有":
+            # wm is None only when no bytes were read (a name match without a file): a Photo matched by its bytes keeps
+            # exactly what the upload would send, mark included
+            if wm is None:
                 warnings.append("站上已有同名的圖，沒有重傳，所以沒加浮水印：" + pair["name"])
             elif wm == watermark.ALREADY:
                 warnings.append("這張看起來已經有環資浮水印，沒有再壓，請核對：" + pair["name"])
             elif wm is not True:
-                warnings.append("浮水印沒加上（%s），圖照原樣上傳：%s" % (wm, pair["name"]))
+                warnings.append("浮水印沒加上（%s），%s：%s" % (wm, "圖照原樣上傳" if action == "新上傳" else "引用的是站上同一個沒加浮水印的檔案",
+                                                            pair["name"]))
         if action in ("新上傳", "既有（站上同一張）") and not any(c in pair["caption"] for c in CREDIT):   # only a reminder; the caption is this document's
             warnings.append("圖說沒寫出處，%s記得到後台補：%s" % ("已照傳，" if action == "新上傳" else "", pair["name"]))
         photos[pair["idx"]] = (photo, pair["caption"])
         actions.append({"name": pair["name"], "photo_id": photo["id"], "action": action,
                         **({"shrunk": note} if note else {}), **({"same": same} if same else {}),
-                        **({"watermark": True} if pair.get("watermark") and wm is True and action != "既有" else {}),
-                        **({"watermark_left": True} if pair.get("watermark_left") and wm is True and action != "既有" else {}),
-                        **({"watermark_existing": True} if pair.get("watermark") and wm == watermark.ALREADY and action != "既有" else {}),
+                        **({"watermark": True} if pair.get("watermark") and wm is True else {}),
+                        **({"watermark_left": True} if pair.get("watermark_left") and wm is True else {}),
+                        **({"watermark_existing": True} if pair.get("watermark") and wm == watermark.ALREADY else {}),
                         **({"watermark_from": pair["watermark_from"]} if pair.get("watermark_from") else {})})   # spec 031: which words marked it, so a misread shows
     if ph["off"]:
         warnings.append(ph["off"])
+    if ph["late"]:
+        warnings.append(PICTURE_LATE)
     return photos, actions, warnings
 
 
@@ -1115,14 +1358,16 @@ def _dupe_lines(rows):
     return lines
 
 
-def resolve_hero(parsed, gql):
-    """Hero image: the first image in the leading block. If it is the same file as one in the body, reuse that Photo; otherwise do not guess and list it as to-do."""
+def resolve_hero(parsed, photos):
+    """Hero image: the first image in the leading block. If it is the same file as one in the body, reuse the Photo
+    resolve_photos used for it (`photos`, by item index: an upload may have been renamed, #92); otherwise do not guess and
+    list it as to-do."""
     if not parsed["pre_media"]:
         return None, []
     todo = []
     first = parsed["pre_media"][0]
-    same = [p["name"] for p in parsed["pairs"] if p["media"] == first]
-    hero = _find_photo(gql, same[0]) if same else None
+    same = [p["idx"] for p in parsed["pairs"] if p["media"] == first and p["idx"] in photos]
+    hero = photos[same[0]][0] if same else None
     if hero is None:
         todo.append("代表圖（%s）在正文找不到對應的【圖片】→ 缺檔名與圖說，請編輯自行設定 heroImage 與 og image" % first)
     if len(parsed["pre_media"]) > 1:
@@ -1522,7 +1767,7 @@ def submit_parsed(parsed, report, dry_run=False):
             parsed = _without(parsed, {top}, parsed["items"], parsed.get("spans") or {})
     with timed(timings, "上傳圖片"):
         photos, actions, warnings = resolve_photos(parsed, cms.gql_with(headers), headers)
-    hero, hero_todo = resolve_hero(parsed, gql)
+    hero, hero_todo = resolve_hero(parsed, photos)
     if not hero and not hero_todo:     # a Google Doc has no leading block, so the hero image always has to be set by a person
         hero_todo = ["代表圖與 og image 請在後台設定（工具沒有設 heroImage，og image 也沒有接）"]
     content = build_content(parsed["items"], photos, parsed.get("spans"))
