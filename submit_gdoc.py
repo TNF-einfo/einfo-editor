@@ -44,11 +44,19 @@ NO_DRIVE_SCOPE = ("還沒有授權工具從 Google 雲端硬碟下載檔案，�
 # Conventions of the submission folder: title candidates follow the title label, and the internal-link line is not published
 TITLE_LABEL = re.compile(r"^標題[:：]\s*")
 SOURCE_LINE = ("新聞資料來源",)
+HERO_MARK = re.compile(r"^(?:首圖|代表圖|頭圖|主圖|封面圖)\s*\*?\s*[:：]?$")                       # in the title area: the picture under this line is the hero image
+BODY_MARK = re.compile(r"^(?:本文|正文|內文)\s*\*?\s*[:：]?$")        # in the title area: the body starts after this line ("內文開始" is an older label, read as a note)
+# A caption's source address, written as its own paragraph under the caption or as the last line of the caption paragraph (#107).
+# "來源：URL" (the source name is itself an address) is not in these: the tool does not guess where to hang that link
+SOURCE_URL_LINE = re.compile(r"^(?:圖片|資料)?來源(?:網址|連結)\s*[:：]\s*(https?://\S+)$")
+SOURCE_URL_TAIL = re.compile(r"\s*(?:圖片|資料)?來源(?:網址|連結)\s*[:：]\s*(https?://\S+)\s*$")
+BARE_SOURCE_URL = re.compile(r"^(?:圖片|資料)?來源\s*[:：]\s*https?://\S+$")
 ORIG_MARK = re.compile(r"[（(]原標[）)]")
 SUBHEAD = ("＃", "#")
 # Leading annotation lines used by the fallback parse (not part of the body), and the two fields after an image in the reader-friendly layout
 META = re.compile(r"^(文|放在其他欄位)[:：]")
 NAME = re.compile(r"^檔名\s*[:：]\s*")
+EXPLAIN = re.compile(r"^說明\s*[:：]")      # a caption label only where an image just came before it; elsewhere such a paragraph is body text
 CAP = re.compile(r"^(?:(?:圖說|圖片說明)\s*[:：]\s*)+")      # "圖說：圖說：" typed twice is one label
 # New submission-folder layout: guide and edit-log sections up front, then "【圖片】（file name）" and "【圖說】caption" lines under each image
 GUIDE = re.compile(r"^\d{0,2}\s*(?:外電|專欄)?(使用守則|編輯紀錄)\s*(?:[:：]|$)")      # "3編輯紀錄：" (list number glued on), "外電編輯紀錄" with no colon
@@ -552,11 +560,31 @@ def _hidden(dtab):
     return out
 
 
+def _hero_table_objs(dtab):
+    """Inline object ids of the pictures in the template's 代表圖 table (spec 033), in order. Other tables, and the text in the cells, are not read."""
+    out = []
+    for el in dtab["body"]["content"]:
+        pars = [e["paragraph"] for r in el.get("table", {}).get("tableRows", []) for c in r.get("tableCells", [])
+                for e in c.get("content", []) if "paragraph" in e]
+        elems = [x for p in pars for x in p.get("elements", [])]
+        if any("代表圖" in x.get("textRun", {}).get("content", "") for x in elems):
+            out += [x["inlineObjectElement"]["inlineObjectId"] for x in elems if "inlineObjectElement" in x]
+    return out
+
+
 def _flag(parsed, dtab):
     """What does not depend on the layout: notes on hidden text and on file names the reporter wrote that hold more than a name,
     the byline at the top of the tab and whether it is a column (spec 019), and the watermark markers (spec 025), taken out here so
     every later step sees clean captions and body."""
     parsed["warnings"] += _hidden(dtab)
+    objects = dtab.get("inlineObjects", {})
+    table = _hero_table_objs(dtab)
+    parsed["pre_objs"] = table + [o for o in parsed.get("pre_objs", []) if o not in table]       # spec 033: the table first (the editor's explicit choice), then pictures under a 首圖 line; resolved to downloaded names in load_images
+    for oid in parsed["pre_objs"]:
+        parsed["images"].setdefault(oid, objects.get(oid, {}).get("inlineObjectProperties", {}).get("embeddedObject", {})
+                                    .get("imageProperties", {}).get("contentUri"))
+    parsed["hero_gdoc"] = True
+    parsed["hero_from"] = "代表圖表格" if table else "首圖標記"         # how the report names the rule; only read when a picture sits before the body
     parsed["byline_line"], parsed["column"] = _opening(dtab, parsed["tab_title"])
     default = gdoc_originals._default_re(parsed["tab_title"])
     for k, p in enumerate(parsed["pairs"]):
@@ -800,6 +828,8 @@ def parse_gdoc(doc, tab_id, day=None):
     warnings = _Warnings()
     title_lines, state, heads = [], "pre", 0     # pre -> title (collecting candidates) -> body
     plain_cands, n_plain, notes, value_next = False, 0, [], False     # candidates written as lines without numbers under a bare "標題："; annotation lines among them
+    hero_mode, hero_objs = False, []      # after a 首圖 line in the title area: the images there are the hero image (#106), not body
+    todo = []                             # things only a person can do, from the rules that decline to guess
     shots, held = [], []                  # each image's [file name, caption] (items first holds ("img", index) and is expanded at the end); images in the title area
     run_imgs, run_groups = [], []         # this run of consecutive images; the fields after them, each group [file name, caption, original text], with caption None = still waiting for the next paragraph
 
@@ -815,7 +845,7 @@ def parse_gdoc(doc, tab_id, day=None):
     def add_img(oid):
         if run_groups:
             settle()
-        shots.append(["%s%s_%d" % (day, tab_title, len(shots) + 1), ""])
+        shots.append(["%s%s_%d" % (day, tab_title, len(shots) + 1), "", None])
         items.append(("img", len(shots) - 1))
         run_imgs.append(len(shots) - 1)
         body_media.append(oid)
@@ -827,7 +857,7 @@ def parse_gdoc(doc, tab_id, day=None):
         for g in run_groups:              # file name and caption written in two paragraphs: if the two do not both have a file name and do not both have a caption, merge them into one group
             last = groups[-1] if groups else None
             if last and not (last[0] and g[0]) and "" in (last[1], g[1]):     # caption "" = not written, None = written with the text in the next paragraph
-                groups[-1] = [last[0] or g[0], last[1] if g[1] == "" else g[1], last[2] + "\v" + g[2]]
+                groups[-1] = [last[0] or g[0], last[1] if g[1] == "" else g[1], last[2] + "\v" + g[2]] + last[3:] + g[3:]
             else:
                 groups.append(list(g))
         n, m = len(groups), len(run_imgs)
@@ -837,7 +867,15 @@ def parse_gdoc(doc, tab_id, day=None):
         for k, g in zip(run_imgs[max(m - n, 0):], groups):
             if g[1] is None:
                 warnings.append("第 %d 張圖的「圖說：」後面沒有字，下一段也不是圖說，圖說留空" % (k + 1))
-            shots[k] = [g[0] or shots[k][0], g[1] or ""]
+            cap, link = g[1] or "", g[3] if len(g) > 3 else None
+            tail = SOURCE_URL_TAIL.search(cap)
+            if tail and not link and _href(tail.group(1)):      # the address written as the caption's last line
+                cap, link = cap[:tail.start()].rstrip(), _href(tail.group(1))
+            if link:
+                warnings.append("第 %d 張圖的來源網址設成這張圖的連結，圖說裡不印網址；%s" % (k + 1, (
+                    "也掛在圖說的來源名稱上" if any(sd.source_span(x) for x in cap.split("\v")) else
+                    "圖說沒有「圖片來源：某某」這類來源文字，請確認要不要補")))
+            shots[k] = [g[0] or shots[k][0], cap, link]
         for g in groups[m:]:              # more fields than images: the extras go into the body as written
             warnings.append("「%s」對不到圖，照原文放進正文" % g[2][:20].replace("\v", " "))
             items.append(("p", g[2]))
@@ -870,12 +908,24 @@ def parse_gdoc(doc, tab_id, day=None):
             continue
         if state == "title":
             numbered = re.match(r"^\d{1,2}[.．、](?!\d)", text)
+            if not numbered and HERO_MARK.match(text):      # a line that only says 首圖: the picture under it is the hero image, not body text (#106)
+                hero_mode = True
+                title_note(pieces)
+                hero_objs += objs
+                continue
+            if not numbered and (hero_mode or plain_cands and title_lines) and BODY_MARK.match(text):      # a line that only says 內文, after a 首圖 line or among title candidates written as bare lines: the body starts here, and the line itself is not text
+                state, hero_mode = "body", False
+                title_note(pieces)
+                for oid in held + objs:
+                    add_img(oid)
+                held = []
+                continue
             if (plain_cands and not numbered and not text.startswith(SOURCE_LINE)       # labels, a byline and the value line of a bare label under a bare title label: annotations, listed in the to-do
                     and (LABEL_ONLY.match(text) or LABEL_LINE.match(text) or BYLINE.search(text) or (value_next and _one_line(text, TITLE_MAX, True)))):
                 notes.append(text)
                 value_next = bool(LABEL_ONLY.match(text))
                 title_note(pieces)
-                held += objs
+                (hero_objs if hero_mode else held).extend(objs)
                 continue
             plain = (plain_cands and not numbered and _one_line(text, TITLE_MAX, True) and not LABEL_LINE.match(text)
                      and not text.startswith(SOURCE_LINE))
@@ -884,7 +934,7 @@ def parse_gdoc(doc, tab_id, day=None):
                     title_lines.append(text)
                     n_plain += plain
                 title_note(pieces)                # also reports an empty chip that left the paragraph empty
-                held += objs                   # keep title-area images for now: more candidates or the internal-link line may follow
+                (hero_objs if hero_mode else held).extend(objs)   # keep title-area images for now: more candidates or the internal-link line may follow
                 continue
             state = "body"                        # candidates end: the internal-link line is not published, and any other paragraph here starts the body
             if held and text.startswith(SOURCE_LINE):
@@ -898,6 +948,8 @@ def parse_gdoc(doc, tab_id, day=None):
             if kind == "img":
                 add_img(v)
                 continue
+            if run_imgs and (not run_groups or run_groups[-1][1] == "") and EXPLAIN.match(v):    # 說明： right after an image (or its file-name line) is its caption (#112)
+                v = "圖說" + v[2:]                # same length, so the spans stay in place
             fields = _img_fields(_unmark(v))      # the marker lines under an image (【圖片】name, 【圖說】caption) are fields too
             if fields and not run_imgs:
                 warnings.append("「%s」前面沒有圖，照原文放進正文" % v[:20].replace("\v", " "))
@@ -917,6 +969,13 @@ def parse_gdoc(doc, tab_id, day=None):
                 _report(v, sp, warnings, "圖說")
                 run_groups[-1][1] = v.replace("\v", " ")
                 continue
+            if run_groups and run_groups[-1][1] and len(run_groups[-1]) == 3 and not heading:   # "來源網址：URL" right under the caption (#107)
+                m = SOURCE_URL_LINE.match(v.strip())
+                if m and _href(m.group(1)):
+                    run_groups[-1].append(_href(m.group(1)))      # the image's link; the line is used up, so it stays out of the body
+                    continue
+                if BARE_SOURCE_URL.match(v.strip()):
+                    todo.append("第 %d 張圖下面的「%s」來源本身是網址，工具不猜連結要掛在哪，照原文留在內文，請到後台處理" % (run_imgs[-1] + 1, re.split("[:：]", v.strip())[0]))
             settle()
             if v.startswith(SUBHEAD):
                 items.append(("h3", v.lstrip("".join(SUBHEAD)).strip()))   # article subheading = header-three, same as the docx path
@@ -950,7 +1009,8 @@ def parse_gdoc(doc, tab_id, day=None):
             warnings.append("檔名「%s」重複，第 %d 張改叫「%s（%d）」" % (name, v + 1, name, v + 1))
             name = "%s（%d）" % (name, v + 1)
         seen.add(name)
-        pairs.append({"idx": len(out), "name": name, "caption": shots[v][1], "media": body_media[v]})
+        pairs.append({"idx": len(out), "name": name, "caption": shots[v][1], "media": body_media[v],
+                      **({"link": shots[v][2]} if shots[v][2] else {})})
         out.append(("p", "【圖片】" + name))
         if shots[v][1]:
             out.append(("p", "【圖說】" + shots[v][1]))
@@ -967,13 +1027,15 @@ def parse_gdoc(doc, tab_id, day=None):
     if _carried(spans):
         warnings.append(_carried(spans))
     parsed = {"title": cands[0] if cands else None, "title_candidates": cands, "items": items, "spans": spans, "meta": {},
-              "pre_media": [], "body_media": body_media, "styles_seen": styles_seen,
+              "pre_media": [], "pre_objs": hero_objs, "body_media": body_media, "styles_seen": styles_seen,
               "images": images, "sources": _sources(objects, images), "folders": _folders(dtab), "tab_title": tab_title,
               "warnings": warnings, "zip": _Blobs()}
     # paired directly, like the loose parse: text that only looks like a marker (【圖片】 in the body) must not shift the count
     parsed["pairs"] = pairs
     if notes:
-        parsed["todo"] = ["標題後面的標註沒進內文，請在後台處理：" + "／".join(notes)]
+        todo.append("標題後面的標註沒進內文，請在後台處理：" + "／".join(notes))
+    if todo:
+        parsed["todo"] = todo
     return _flag(parsed, dtab)
 
 
@@ -1033,6 +1095,15 @@ def _mark_segs(text):
                 cuts.append(m.start())
         out += list(zip(cuts, cuts[1:] + [piece.end()]))
     return out
+
+
+def _marker_lines(text, segs):
+    """Are the pieces of a paragraph marker lines (blank ones allowed), optionally followed by a references heading and the lines
+    under it? Those trailing pieces are cut into paragraphs of their own, so the heading is read as a heading and the marker lines
+    still end where the next label starts."""
+    head = next((k for k, (a, b) in enumerate(segs) if sd._bare(text[a:b]) in REFS), len(segs))
+    lines = [text[a:b].strip() for a, b in segs[:head]]
+    return all(not s or MARK.match(s) for s in lines) and (head == len(segs) or any(lines))
 
 
 def _loose_paragraphs(dtab, warnings):
@@ -1117,7 +1188,7 @@ def _loose_paragraphs(dtab, warnings):
     for p in paras:
         segs = _mark_segs(p["text"])
         if p.get("table") or p["det"] != p["text"] or not (p["objs"] or len(segs) > 1) or not p["det"] \
-                or not all(not p["text"][a:b].strip() or MARK.match(p["text"][a:b].strip()) for a, b in segs):
+                or not _marker_lines(p["text"], segs):
             split.append(p)
             continue
         if p["objs"]:
@@ -1341,7 +1412,7 @@ def _loose_body(paras, new, day, tab_title, objects, warnings, todo):
                     if not cap and i < len(paras):                # the caption label alone on a line, with the caption in the next paragraph
                         cap, i = paras[i]["det"], i + 1
                         _report(paras[i - 1]["text"], paras[i - 1]["spans"], warnings, "圖說", True)
-                elif nxt and nxt["det"] and not nxt["objs"] and not nxt.get("table") and not nxt["head"]:
+                elif nxt and nxt["det"] and not nxt["objs"] and not nxt.get("table") and not nxt["head"] and not sd._spare("p", nxt["det"]):
                     nc = _name_cap_at(paras, i)
                     if nc:
                         name, cap, used = nc
@@ -1378,7 +1449,7 @@ def _loose_body(paras, new, day, tab_title, objects, warnings, todo):
             prev_short = False
             continue
         bare = sd._bare(p["text"])
-        in_refs = in_refs or bare in REFS
+        in_refs = in_refs or bare in REFS or sd._spare("p", p["text"])     # nor after the spare-pictures heading (#122)
         nxt = paras[i] if i < len(paras) else None
         if p["text"].startswith(SUBHEAD):
             items.append(("h3", p["text"].lstrip("".join(SUBHEAD)).strip()))
@@ -1510,6 +1581,7 @@ def load_images(parsed):
         parsed["zip"][name] = data
         rename[oid] = name
     parsed["body_media"] = [rename.get(m) for m in parsed["body_media"]]
+    parsed["pre_media"] = [rename[o] for o in parsed.get("pre_objs", []) if o in rename]    # a table picture that could not be downloaded is skipped, with the body's first picture as the fallback
     for p in parsed["pairs"]:
         p["media"] = rename.get(p["media"])       # an image that was not downloaded becomes None -> resolve_photos leaves a placeholder and never reads a nonexistent file
 

@@ -25,6 +25,8 @@ from browser_session import (  # noqa: F401
     browser,
     close_login_browser,
     firefox_profile,
+    login_url,
+    open_login_window,
     opened_ago,
     profile_in_use,
     profile_processes,
@@ -42,6 +44,52 @@ def _selftest():
             raise AssertionError("該擋沒擋：%r" % bad)
         except RuntimeError:
             pass
+    assert login_url(TEST_GQL) == "https://cms-dev.e-info.org.tw/api/auth/google/start"   # #85: straight to the Google sign-in start
+    try:
+        login_url("https://example.run.app/api/graphql")
+        raise AssertionError("該擋沒擋")
+    except RuntimeError:
+        pass
+    # the login window opens that address (Popen and the browser lookup are faked, no real browser); the reply carries no URL
+    import subprocess
+    import tempfile
+    import browser_session as bs
+    calls, saved = [], (subprocess.Popen, bs.browser, bs.profile_in_use, bs._name_profile, os.environ.get("EINFO_CHROME_PROFILE"))
+    saved_off = os.environ.get("EINFO_NO_AUTOCLOSE")
+    os.environ["EINFO_NO_AUTOCLOSE"] = "1"       # these checks are about the launch only; the watcher is covered by _selftest_watch
+    try:
+        with tempfile.TemporaryDirectory() as base:
+            os.environ["EINFO_CHROME_PROFILE"] = os.path.join(base, "profile-x")     # the launch claims are kept beside the profile folder
+            subprocess.Popen = lambda args, **kw: calls.append(args)
+            bs.browser = lambda: ("Firefox", "exe", "P")
+            assert "http" not in open_login_window(TEST_GQL) and calls[-1] == ["exe", login_url(TEST_GQL)], calls
+            # #105: a second call within the grace time opens nothing more (Firefox is never "in use", so only the claim stops it)
+            n = len(calls)
+            assert "不會再多開" in open_login_window(TEST_GQL) and len(calls) == n, calls
+            os.remove(os.path.join(base, "firefox-login.launching"))
+            prof = os.path.join(base, "p")
+            bs.browser, bs.profile_in_use, bs._name_profile = (lambda: ("Chrome", "exe", prof), lambda p, n: False, lambda p: None)
+            assert "http" not in open_login_window(TEST_GQL) and calls[-1][-1] == login_url(TEST_GQL), calls
+            assert "--user-data-dir=" + prof in calls[-1], calls
+            # Chrome and Edge show the profile as in use only ~0.3 s after starting: two more calls in that gap must not launch again
+            n = len(calls)
+            assert "不會再多開" in open_login_window(TEST_GQL) and "不會再多開" in open_login_window(TEST_GQL) and len(calls) == n, calls
+            claim = prof + ".launching"
+            assert not bs._claim_launch(claim, os.path.getmtime(claim) + bs.LAUNCH_GRACE - 1)       # still inside the grace time
+            assert bs._claim_launch(claim, os.path.getmtime(claim) + bs.LAUNCH_GRACE + 1)           # expired: taken over
+            old = time.time() - bs.LAUNCH_GRACE - 5
+            os.utime(claim, (old, old))
+            assert "http" not in open_login_window(TEST_GQL) and len(calls) == n + 1, calls          # an old claim does not block a later login
+    finally:
+        subprocess.Popen, bs.browser, bs.profile_in_use, bs._name_profile = saved[:4]
+        if saved_off is None:
+            os.environ.pop("EINFO_NO_AUTOCLOSE", None)
+        else:
+            os.environ["EINFO_NO_AUTOCLOSE"] = saved_off
+        if saved[4] is None:
+            os.environ.pop("EINFO_CHROME_PROFILE", None)
+        else:
+            os.environ["EINFO_CHROME_PROFILE"] = saved[4]
     host = "cms-dev.e-info.org.tw"
     jar = [{"name": COOKIE, "domain": ".e-info.org.tw", "value": "上層網域"},
            {"name": "other", "domain": host, "value": "別的名字"},
@@ -199,4 +247,151 @@ def _selftest():
     finally:
         if saved is not None:
             os.environ["EINFO_CHROME_PROFILE"] = saved
+    _selftest_watch()
     print("ok")
+
+
+def _selftest_watch():
+    """#113, the login watcher: the sign-in test on address-bar text, the decision loop with fake samples and a fake clock, one watcher per profile,
+    the switch that turns it off, and the texts. No browser is started or closed, no PowerShell runs."""
+    import itertools
+    import subprocess
+    import tempfile
+    import browser_session as bs
+    gql = TEST_GQL
+    # the reader's command line: the script rides on -Command; none of the flags endpoint protection dislikes
+    cmd = bs._reader_command()
+    assert cmd[-2:] == ["-Command", bs._PS_READER] and cmd[1:3] == ["-NoProfile", "-NonInteractive"], cmd[:4]
+    low = [a.lower() for a in cmd]
+    assert not any(f in low for f in ("-encodedcommand", "-ec", "-executionpolicy", "-ep", "-windowstyle", "-w")), cmd[:4]
+    assert '"' not in bs._PS_READER      # nothing for the argument quoting to escape
+    # address-bar text: only the CMS host's own pages outside the sign-in flow count (the sequence seen on the test site is in login_done's docstring)
+    for text in ("cms-dev.e-info.org.tw", "cms-dev.e-info.org.tw/", "https://cms-dev.e-info.org.tw/posts/1?a=b#c", "CMS-DEV.e-info.org.tw/admin"):
+        assert bs.login_done(text, gql), text
+    for text in ("", "chrome://newtab/", "cms-dev.e-info.org.tw/api/auth/google/start", "cms-dev.e-info.org.tw/api/auth/google/callback?code=X",
+                 "cms-dev.e-info.org.tw/signin?from=%2F", "accounts.google.com/v3/signin/accountchooser", "accounts.google.com/v3/signin/challenge/pwd",
+                 "accounts.google.com.tw/accounts/SetSID", "cms-dev.e-info.org.tw.evil.example/", "evil.example/cms-dev.e-info.org.tw",
+                 "accounts.google.com/?continue=https://cms-dev.e-info.org.tw/"):
+        assert not bs.login_done(text, gql), text
+    assert "SECRET" not in bs._bar("https://cms-dev.e-info.org.tw/api/auth/google/callback?code=SECRET#SECRET") and "https" not in bs._bar("HTTPS://X/y")
+    assert bs._sample("GONE") == bs.GONE and bs._sample("N") is None and bs._sample("U\ta/b\tc") == ["a/b", "c"] and bs._sample("garbage") is None
+
+    flow = [None, ["cms-dev.e-info.org.tw/api/auth/google/start"], ["accounts.google.com/v3/signin/accountchooser"], ["accounts.google.com/v3/signin/challenge/pwd"],
+            ["accounts.google.com.tw/accounts/SetSID"], ["cms-dev.e-info.org.tw"], ["cms-dev.e-info.org.tw"], ["cms-dev.e-info.org.tw"]]
+    with tempfile.TemporaryDirectory() as base:
+        prof = os.path.join(base, "einfo-cms-mcp", "chrome-profile")
+        os.makedirs(os.path.dirname(prof))
+        closed = []
+
+        def run(samples, opened=0, clock=None, close_result=True):
+            closed.clear()
+            if opened is not None:
+                with open(_opened_marker(prof), "w") as f:
+                    f.write(str(time.time() - opened))
+            elif os.path.exists(_opened_marker(prof)):
+                os.remove(_opened_marker(prof))
+            return bs.watch_login(prof, "Chrome", gql, iter(samples), close=lambda p, n: closed.append((p, n)) or close_result,
+                                  **({"clock": clock} if clock else {}))
+        assert run(flow) == "closed" and closed == [(prof, "Chrome")], closed
+        n_used = []
+        assert run(itertools.chain(flow[:5], (n_used.append(1) or s for s in flow[5:]))) == "closed" and len(n_used) == bs.WATCH_CONFIRM, "確認了兩次就關，不再往後讀"
+        assert run(flow[:5] + [["cms-dev.e-info.org.tw"], ["cms-dev.e-info.org.tw/api/auth/google/callback"], ["cms-dev.e-info.org.tw"], ["cms-dev.e-info.org.tw/signin"]]) == "ended" and not closed, "只閃過一次不算"
+        assert run([None, None, ["accounts.google.com/v3/signin/accountchooser"]] * 3) == "ended" and not closed
+        assert run([["chrome://newtab/", "cms-dev.e-info.org.tw/posts"]] * 2) == "closed", "兩個視窗，只要有一個登入完成"
+        assert run(flow[:3] + [bs.GONE]) == "gone" and not closed, "人自己先關了"
+        assert run(flow, opened=None) == "not-ours" and not closed, "工具沒記錄開過的視窗不碰"
+        assert run(flow, opened=bs.WATCH_LIMIT + 120) == "not-ours" and not closed, "記錄太舊也不碰"
+        assert run(flow, close_result=False) == "stuck" and closed == [(prof, "Chrome")]
+        ticks = itertools.count(0, 100)              # the fake clock jumps 100 s per look
+        assert run(itertools.repeat(["cms-dev.e-info.org.tw/api/auth/google/start"]), clock=lambda: next(ticks)) == "timeout" and not closed, "到期不關"
+        # a second watcher on the same profile backs off; the first leaves the outcome beside the profile and removes its claim
+        saved = (bs._autoclose_wanted, bs.profile_processes, bs._read_bars, bs.close_login_browser)
+        try:
+            bs._autoclose_wanted = lambda name: True
+            bs.profile_processes = lambda p: [(7, True), (5, False)]
+            bs._read_bars = lambda pids, seconds: iter(flow) if pids == [5] else iter(())   # only the window process, not the headless reader
+            bs.close_login_browser = lambda p, n: closed.append((p, n)) or True
+            claim = prof + ".watching"
+            os.makedirs(os.path.dirname(claim), exist_ok=True)
+            open(claim, "w").close()
+            closed.clear()
+            assert bs.watch_main(prof, "Chrome", gql) is None and not closed, "已有監看的就退出"
+            assert os.path.exists(claim), "別人的宣告檔不能刪"
+            os.remove(claim)
+            with open(_opened_marker(prof), "w") as f:
+                f.write(str(time.time()))
+            assert bs.watch_main(prof, "Chrome", gql) == "closed" and closed == [(prof, "Chrome")]
+            assert not os.path.exists(claim) and bs._gave_up_note(prof) == "" and not os.path.exists(prof + ".autoclose"), "成功的不留話，結果檔讀完就刪"
+            bs._read_bars = lambda pids, seconds: iter(())
+            assert bs.watch_main(prof, "Chrome", gql) == "ended"
+            bs.profile_processes = lambda p: []
+            start = bs.WATCH_START
+            try:
+                bs.WATCH_START = 0                   # do not wait for a browser process that is not coming
+                assert bs.watch_main(prof, "Chrome", gql) == "no-browser"
+            finally:
+                bs.WATCH_START = start
+            with open(prof + ".autoclose", "w") as f:
+                f.write("timeout")
+            assert bs._gave_up_note(prof) == bs.GAVE_UP and bs._gave_up_note(prof) == "", "到期沒關的，下一次說一句，說完就忘"
+        finally:
+            bs._autoclose_wanted, bs.profile_processes, bs._read_bars, bs.close_login_browser = saved
+        # the switch and the platform: only Windows, only the dedicated Chrome and Edge windows, never Firefox or a frozen binary
+        off = os.environ.get("EINFO_NO_AUTOCLOSE")
+        try:
+            os.environ.pop("EINFO_NO_AUTOCLOSE", None)
+            assert bs._autoclose_wanted("Chrome") == (sys.platform == "win32") and bs._autoclose_wanted("Edge") == (sys.platform == "win32")
+            assert not bs._autoclose_wanted("Firefox")
+            os.environ["EINFO_NO_AUTOCLOSE"] = "1"
+            assert not bs._autoclose_wanted("Chrome") and not bs._autoclose_wanted("Edge")
+            assert not bs._start_watcher(prof, "Chrome", gql), "關掉開關就不起監看"
+        finally:
+            if off is None:
+                os.environ.pop("EINFO_NO_AUTOCLOSE", None)
+            else:
+                os.environ["EINFO_NO_AUTOCLOSE"] = off
+        # starting it: detached, the same program with --watch-login, and a refused breakaway falls back to a plain detached start
+        popen, wanted = subprocess.Popen, bs._autoclose_wanted
+        keep = (bs._start_watcher, bs.browser, bs.profile_in_use, bs._name_profile, os.environ.get("EINFO_CHROME_PROFILE"))
+        seen = []
+        try:
+            bs._autoclose_wanted = lambda name: True
+            subprocess.Popen = lambda cmd, **kw: seen.append((cmd, kw["creationflags"]))
+            assert bs._start_watcher(prof, "Chrome", gql)
+            cmd, flags = seen[-1]
+            assert cmd[-4:] == ["--watch-login", prof, "Chrome", gql] and os.path.basename(cmd[-5]) == "einfo_submit.py", cmd
+            assert flags & 0x8 and flags & 0x200 and flags & 0x01000000, hex(flags)
+            tries = []
+
+            def refuse_breakaway(cmd, **kw):
+                tries.append(kw["creationflags"])
+                if kw["creationflags"] & 0x01000000:
+                    raise OSError("job does not allow breakaway")
+            subprocess.Popen = refuse_breakaway
+            assert bs._start_watcher(prof, "Chrome", gql) and len(tries) == 2 and not tries[1] & 0x01000000 and tries[1] & 0x8, tries
+            subprocess.Popen = lambda cmd, **kw: (_ for _ in ()).throw(OSError("no"))
+            assert not bs._start_watcher(prof, "Chrome", gql)
+            # the texts follow what is real: the watcher started -> it closes by itself; otherwise the person says so and the next call closes
+            bs.browser, bs.profile_in_use, bs._name_profile = (lambda: ("Chrome", "exe", prof), lambda p, n: False, lambda p: None)
+            subprocess.Popen = lambda cmd, **kw: seen.append((cmd, 0))
+            os.environ["EINFO_CHROME_PROFILE"] = prof
+            for ok, want, other in ((True, bs.DONE_NOTE, bs.ASK_NOTE), (False, bs.ASK_NOTE, bs.DONE_NOTE)):
+                for f in (prof + ".launching", prof + ".watching"):
+                    if os.path.exists(f):
+                        os.remove(f)
+                bs._start_watcher = lambda *a: ok
+                reply = bs.open_login_window(gql)
+                assert want in reply and other not in reply and "已開登入視窗" in reply and "http" not in reply, reply
+            # a note that says a window closes by itself names which one (#124); the ask-to-come-back note promises no such thing
+            assert all("標題有「%s」的那個視窗" % bs.PROFILE_NAME in t for t in (bs.DONE_NOTE, bs.HOW_TO_LOGIN)) and "自己關" not in bs.ASK_NOTE
+            with open(prof + ".autoclose", "w") as f:
+                f.write("timeout")
+            os.remove(prof + ".launching")
+            assert bs.open_login_window(gql).startswith(bs.GAVE_UP), "上次到期沒關的，開頭說一句"
+        finally:
+            subprocess.Popen, bs._autoclose_wanted = popen, wanted
+            bs._start_watcher, bs.browser, bs.profile_in_use, bs._name_profile = keep[:4]
+            if keep[4] is None:
+                os.environ.pop("EINFO_CHROME_PROFILE", None)
+            else:
+                os.environ["EINFO_CHROME_PROFILE"] = keep[4]

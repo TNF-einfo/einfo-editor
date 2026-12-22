@@ -5,6 +5,95 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-22
+
+### Added
+
+- `submit_gdoc` sets the draft's hero image and OG image (spec 033, #84). It takes the first picture in the template's
+  代表圖 table; if the same picture (same downloaded bytes, or the same picture recompressed by spec 032's comparison)
+  is in the body, that body Photo is used, and if not, nothing
+  is guessed or uploaded and the report lists a to-do. A document whose table is empty or missing (template v3 and
+  earlier) uses the first picture in the body. The report names the rule used. A table picture that could not be
+  downloaded is not replaced by another picture.
+
+- `freeze/release.py preflight` takes `--mac-repo` for a Mac build that ran in the maintainer's private packaging
+  repository because the organization's Actions minutes were used up (#119). Only that repository and this one are
+  accepted; the packaging repository must be private and writable by maintainers only. HEAD now has to be on a branch of
+  `origin`, so that a second remote cannot stand in for it.
+
+- On Windows, the dedicated Chrome or Edge login window closes by itself once the sign-in is done (#113, spec 034). A
+  detached watcher (the submit program run again with `--watch-login`, at most 10 minutes, one per profile) reads the
+  window's address bar through Windows UI Automation (PowerShell, no new package) and, when the bar shows the CMS's own
+  host outside the sign-in paths (`api/auth`, `signin`) for two consecutive seconds, asks the window to quit. It only acts on
+  a window whose profile is the tool's own and has the tool's `.opened` record; the everyday Firefox and any window the
+  tool did not open are never touched, and an address's query string and fragment are never kept. If the watcher gives
+  up, the next `cms_login` says so. `EINFO_NO_AUTOCLOSE=1` turns it off. Mac keeps the old behavior (the window is
+  closed by the next call that needs the login).
+
+### Changed
+
+- The login window opens the CMS's Google sign-in start (`/api/auth/google/start`) instead of the home page, so the
+  daily re-login skips the click on the sign-in page's button (#85).
+- The login-window watcher passes its PowerShell script with `-Command` instead of `-EncodedCommand`, the way the
+  process listing already does, to avoid a launch pattern that endpoint protection may flag (#116). Behavior is unchanged.
+
+### Fixed
+
+- `submit_gdoc` cuts a paragraph that holds the `【檔名】` and `【圖說】` lines and a references heading, separated by soft line
+  breaks, in a tab without a `標題：` label (#130). Before, the whole paragraph became the file name, the photo lost its
+  caption, and the heading was swallowed, so the references were guessed by format and one could be lost. The heading and the
+  lines under it now become paragraphs of their own, as when typed with Enter.
+- The `cms_login` replies and tool descriptions now say which window closes by itself on Windows: the one with
+  `環資編輯助手` in its title; other browser windows are not touched (#124). Only the wording changed.
+- `freeze/release.py pack-check` stops before the shell is packed when `node_modules`, `submit/oauth_client.json` or
+  `submit/report_config.json` is missing from `mcpb/`, and names what is missing (#123). None of them is in git, so a
+  fresh checkout could be packed into a bundle that does not work.
+- Spare pictures kept after the references under a 圖片備選 line stay out of the draft and are not uploaded (#122). The
+  line ends the references range and goes into neither the field nor the body, and the report's to-do list says how many
+  spare pictures were not uploaded. The section ends at the next known one (a subheading, 參考資料, a dropdown note,
+  延伸閱讀 and the like, or a working-area heading); other text under it is left out and reported.
+
+- `submit_gdoc` puts each source in a references paragraph into its own entry of the references field when the sources
+  are written one per line with soft line breaks, instead of joining them into one entry (#104). A line that is only a
+  web address stays with the line above it, so a title followed by its address on the next line is still one entry. The
+  report says when a paragraph was split.
+- `submit_gdoc` reads a line that only says 首圖, 代表圖, 頭圖, 主圖 or 封面圖 under the title as a marker (#106). The
+  picture under it is the hero image: it stays out of the body, and the draft's hero image and OG image are that
+  picture's Photo when the same picture is in the body (the rule from spec 033; if the body has no copy, nothing is
+  guessed and the report lists a to-do). The marker line and a following line that only says 內文, 本文 or 正文 no longer
+  become title candidates. The report's `hero_rule` reads 首圖標記 when the picture came from a marker line and 代表圖表格
+  when it came from the template's table.
+- `submit_gdoc` treats a source address written under an image's caption as that image's link instead of body text
+  (#107). A line `來源網址：URL` or `來源連結：URL` right under the caption, or as the last line of the caption paragraph,
+  is set as the image hyperlink (the editor's image link, entity `url`), and also on the source name in the caption
+  (`圖片來源：某某`, `資料來源：某某`, `來源：某某`) when it has one. The caption stays plain text with no address in it.
+  The report says which images got a link and which of them have no source text in the caption. A source that is itself
+  an address (`圖片來源：URL`) is left as written and listed in the to-do. A line with no caption before it, or after
+  body text, stays a body paragraph.
+- `submit_gdoc` reads a paragraph that starts with 說明： right after an image (or after its file-name line) as that image's
+  caption, the same as 圖說： (#112). Elsewhere a paragraph that starts with 說明： stays body text. Only the strict parse
+  (tabs with a title label) reads it; the loose parse is unchanged.
+- The replies of `cms_login` and the tool descriptions no longer say the tool closes the login window by itself everywhere:
+  they follow what each platform does (#113). Windows with Chrome or Edge closes it after the sign-in; Mac closes it on
+  the next call, so the person is asked to say when the login is done.
+- `cms_login` opens at most one login page per 20 seconds (#105). Calls that arrive in that time (a host retrying, the
+  assistant calling again, two calls at once) are told the window was just opened and open nothing. Before, Chrome and Edge
+  showed the profile as in use only about 0.3 s after starting, so a second call in that gap opened one more page in the
+  same browser each time; with Firefox as the browser every call opened a new tab.
+- `check_similar_photos` asks the site for vector-similar photos 3 ids at a time with a 3 second pause, instead of all
+  ids in one query. On production 13 ids in one call exhausted the site's connection pool (#91).
+- The GA4 report takes its raw numbers and its estimate without bots from the same (country, screen resolution, device)
+  segment rows, as sums, instead of raw numbers from an ungrouped query (#97). An ungrouped query leaves out the views
+  GA4 files under "(other)" (2025: 9,441,152 views against 10,935,509 grouped), so the estimate could exceed the raw
+  number. The site total, the home page, the top ten values and the per-post numbers are all built this way. The bot rule
+  keeps the name 2026-12-11b: the rule itself did not change.
+- The GA4 report leaves out pages titled 找不到頁面 (the site's 404s, mostly /search/google/<word>; 16,342 views in
+  12/7-12/13) from every figure: total views, home page, top ten pages and sources, raw and without bots (#98). The
+  weekly report's opening note says so. That week's total drops from 419,355 to 403,013 views and the estimate without
+  bots from 68,761 to 67,921.
+- The `ci` workflow no longer runs on pushes and pull requests; it is started by hand, on the commit about to be released
+  (#118). Its `commit-messages` job only runs the checker's selftest there, since there is no pull request to read.
+
 ## [0.20.0] - 2026-12-17
 
 ### Added

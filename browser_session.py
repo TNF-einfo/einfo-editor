@@ -29,10 +29,14 @@ TIMEOUT = 30                    # upper limit for a whole headless Chrome run (a
 # When a user says they are done, the window is often still open. On Mac the browser keeps running after its window is closed, so the profile stays held and the whole program must quit.
 # When reading the login state, the tool itself asks the dedicated login browser to quit (close_login_browser), and only if that fails does it ask the person to close it by hand
 CLOSE = "把整個視窗關掉（Windows 按右上角 X；Mac 要按 Command+Q 結束，只關視窗不算）"
+PROFILE_NAME = "環資編輯助手"   # the name the dedicated profile shows in Chrome and Edge, so colleagues recognize it at a glance as the tool's login window
+# Which window the reply means when it says one closes by itself: the everyday browser may be open next to it (#124)
+TOOL_WINDOW = "標題有「%s」的那個視窗" % PROFILE_NAME
 # The command-line login command is documented in the README and not written here: a model would read it out to colleagues who never use a command line
 HOW_TO_LOGIN = ("請執行 cms_login，在跳出的瀏覽器視窗（Chrome、Edge 或 Firefox）"
-                "用 Google 登入後台，看到後台畫面後回來再試一次就好（Chrome、Edge 的登入視窗工具會自己關掉；"
-                "Firefox 用你平常的視窗，不用關）。只在工具跳出的視窗登入才算，在 AI 程式內建的瀏覽器登入，工具讀不到。")
+                "用 Google 登入後台，看到後台畫面後回來再試一次就好（Windows 的 Chrome、Edge 登入完成後，" + TOOL_WINDOW + "會自己關掉，"
+                "其他瀏覽器視窗不受影響；Mac 的要回來說一聲才會關；Firefox 用你平常的視窗，不用關）。"
+                "只在工具跳出的視窗登入才算，在 AI 程式內建的瀏覽器登入，工具讀不到。")
 NOT_LOGGED_IN = "還沒登入環資後台，或登入已過期（登入一次約管一天）。" + HOW_TO_LOGIN
 NOT_RECOGNIZED = ("CMS 不認得這次登入（可能過期、帳號被刪，或登入的不是這個站）。" + HOW_TO_LOGIN
                   + "重新登入還是這樣，請找負責的同事（CMS 的登入機制可能改了）。")
@@ -169,6 +173,13 @@ def site_url(gql_url):
     return "%s://%s/" % (u.scheme, u.netloc)
 
 
+def login_url(gql_url):
+    """Where the login window opens: the CMS's own Google sign-in start, the address its sign-in page's button goes to
+    (public CMS source: packages/eic/admin/pages/signin.tsx; the handler seals its own state and needs nothing from the
+    page). It saves the editor the click on that button at the daily re-login (#85)."""
+    return site_url(gql_url) + "api/auth/google/start"
+
+
 def profile_in_use(profile, name="Chrome"):
     """Whether a browser has this profile open (the login window not yet closed). Starting another while it is open merges into that window, and Firefox's cookies may not have been written back yet."""
     if sys.platform == "win32":    # while open it holds an exclusive lock file (deleted on close) that other programs cannot open: lockfile for Chrome and Edge, parent.lock for Firefox
@@ -287,9 +298,6 @@ def _login_args(name, exe, profile, url):
     return [exe, "--user-data-dir=" + profile, "--no-first-run", "--no-default-browser-check", url]
 
 
-PROFILE_NAME = "環資編輯助手"   # the name the dedicated profile shows in Chrome and Edge, so colleagues recognize it at a glance as the tool's login window
-
-
 def _name_profile(profile, title=PROFILE_NAME):
     """Rename the dedicated profile's displayed name to title (Local State and Default\\Preferences). Only profiles still on the browser's default name are changed; a name a person set is left alone.
     This must happen while the browser does not have this profile open: Chrome and Edge write their in-memory values back to Local State on close. If it fails, so be it; login is not blocked."""
@@ -321,27 +329,227 @@ def _reader_args(exe, profile):
             "--no-first-run", "--no-default-browser-check", "about:blank"]
 
 
+LAUNCH_GRACE = 20               # seconds after a launch during which another call opens nothing: Chrome and Edge show the profile as in use only about 0.3 s after starting, and Firefox is never checked
+
+
+def _claim_launch(path, now=None, grace=LAUNCH_GRACE):
+    """Whether this call may launch the login window: the first caller takes `path` (created exclusively, so two calls at the same instant cannot both
+    win), and nobody else may launch until LAUNCH_GRACE seconds have passed. An older claim is taken over. Opening the window twice in that time
+    (a host retrying, the assistant calling again, two calls at once) puts one more page into the same browser each time (#105).
+    shortcut: two calls that both find an expired claim at the same instant can both launch; upgrade if that is ever seen."""
+    now = now or time.time()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        return True
+    except FileExistsError:
+        pass
+    try:
+        if now - os.path.getmtime(path) < grace:
+            return False
+        os.utime(path, (now, now))
+    except OSError:
+        pass
+    return True
+
+
+WATCH_LIMIT = 600               # seconds the login watcher lives; after that it gives up without closing anything
+WATCH_CONFIRM = 2               # consecutive polls (about 1 s apart) that must show the signed-in page before the window is closed
+GONE = "gone"                   # what the address-bar reader yields when the browser has exited
+WATCH_START = 15                # seconds the watcher waits for the browser's main process to show up after the window was launched
+DONE_NOTE = TOOL_WINDOW + "在登入完成後會自己關掉（其他瀏覽器視窗不受影響），不用再說一聲；沒關的話回來說一聲，工具會處理。"
+ASK_NOTE = "看到後台畫面後回來說一聲，工具會關掉那個視窗。"
+GAVE_UP = "上一個登入視窗等了 10 分鐘沒看到登入完成，所以沒有自動關；那個視窗不用了的話，請整個關掉。"
+
+# Reads the address bar of the dedicated window through Windows' UI Automation (built into .NET Framework, nothing to install): the omnibox control is found by its
+# class name, so the language of the browser does not matter. One line per second on stdout: "U<TAB>address<TAB>address..." (one per window), "N" (nothing readable), "GONE" (no listed process is left).
+# It ends by itself after EINFO_WATCH_SECONDS or when the watcher (EINFO_WATCH_PARENT) is gone, and it only reads: it clicks and types nothing.
+_PS_READER = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$ids = @($env:EINFO_WATCH_PIDS -split ',' | ForEach-Object { [int]$_ })
+$parent = [int]$env:EINFO_WATCH_PARENT
+$end = (Get-Date).AddSeconds([int]$env:EINFO_WATCH_SECONDS)
+$AE = [System.Windows.Automation.AutomationElement]
+$TS = [System.Windows.Automation.TreeScope]
+$bar = New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, 'OmniboxViewViews')
+while ((Get-Date) -lt $end) {
+  if (-not (Get-Process -Id $ids)) { 'GONE'; break }
+  if (-not (Get-Process -Id $parent)) { break }
+  $seen = @()
+  foreach ($p in $ids) {
+    $wins = $AE::RootElement.FindAll($TS::Children, (New-Object System.Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $p)))
+    foreach ($w in $wins) {
+      $e = $w.FindFirst($TS::Descendants, $bar)
+      if ($e) { $v = $e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value; if ($v) { $seen += $v } }
+    }
+  }
+  if ($seen) { 'U' + [char]9 + ($seen -join [char]9) } else { 'N' }
+  Start-Sleep -Milliseconds 1000
+}
+"""
+
+
+def _bar(text):
+    """What the address bar shows -> 'host/path' in lower case: the scheme, the query string and the fragment are cut off (they can carry one-time sign-in codes and are never kept)."""
+    t = text.strip().lower().split("?", 1)[0].split("#", 1)[0]     # the query first: it may itself contain "://"
+    return t.split("://", 1)[-1]
+
+
+def login_done(text, gql_url):
+    """Whether this address-bar text is the signed-in CMS: the CMS's own host and a path that is not part of the sign-in flow.
+    Observed on the test site (Chrome, 2026-12-21): cms-dev.e-info.org.tw/api/auth/google/start -> accounts.google.com/v3/signin/accountchooser -> .../challenge/pwd
+    -> accounts.google.com.tw/accounts/SetSID -> cms-dev.e-info.org.tw (the home page; Chrome shows the root path as nothing)."""
+    host, _, path = _bar(text).partition("/")
+    return host == urlsplit(site_url(gql_url)).netloc.lower() and not path.startswith(("api/auth", "signin"))
+
+
+def watch_login(profile, name, gql_url, samples, close=None, clock=time.monotonic, limit=WATCH_LIMIT):
+    """The decision of the login watcher, with the system faked out for tests. samples yields what the reader saw each second: a list of address-bar texts (one per window),
+    None (nothing readable) or GONE. Returns "closed" (signed in, the window was asked to quit and the profile released), "stuck" (asked, but the browser did not let go), "gone" (the person closed it first),
+    "not-ours" (no recent .opened record: this tool did not open it, so nothing is touched), "timeout" (the limit passed without a signed-in page; nothing is closed)
+    or "ended" (the reader stopped early, for example PowerShell would not run; nothing is closed)."""
+    close = close or close_login_browser
+    deadline, streak = clock() + limit, 0
+    for sample in samples:
+        if sample == GONE:
+            return "gone"
+        if clock() >= deadline:
+            break
+        streak = streak + 1 if sample and any(login_done(t, gql_url) for t in sample) else 0
+        if streak >= WATCH_CONFIRM:
+            if opened_ago(profile) > limit + 60:     # only a window this tool opened, and not long ago
+                return "not-ours"
+            return "closed" if close(profile, name) else "stuck"
+    return "timeout" if clock() >= deadline else "ended"
+
+
+def _sample(line):
+    """One line of the reader's output -> a sample for watch_login."""
+    if line == "GONE":
+        return GONE
+    return line.split("\t")[1:] if line.startswith("U\t") else None
+
+
+def _reader_command():
+    """The reader's command line: the script goes in with -Command like profile_processes does, never -EncodedCommand, -ExecutionPolicy or -WindowStyle (heuristics for endpoint protection);
+    the script has no double quote, so Windows' argument quoting leaves it alone."""
+    return [_sys32("WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", _PS_READER]
+
+
+def _read_bars(pids, seconds):
+    """Samples for watch_login, read from a PowerShell child running _PS_READER; ends when the child ends (deadline, browser gone, or this process gone)."""
+    ps = _reader_command()
+    env = dict(os.environ, EINFO_WATCH_PIDS=",".join(map(str, pids)), EINFO_WATCH_SECONDS=str(seconds), EINFO_WATCH_PARENT=str(os.getpid()))
+    proc = subprocess.Popen(ps, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, creationflags=0x08000000)   # CREATE_NO_WINDOW
+    try:
+        for raw in proc.stdout:
+            yield _sample(raw.decode("utf-8", "replace").strip("\r\n"))
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def _autoclose_wanted(name):
+    """Closing the window by itself: Windows, Chrome or Edge (the dedicated window), running from the sources and not from a PyInstaller binary; EINFO_NO_AUTOCLOSE=1 turns it off."""
+    return sys.platform == "win32" and name != "Firefox" and not getattr(sys, "frozen", False) and os.environ.get("EINFO_NO_AUTOCLOSE") != "1"
+
+
+def _watching(profile):
+    """Whether a login watcher is alive for this profile: it keeps its claim file while it runs, and the claim only counts for as long as a watcher can live."""
+    try:
+        return time.time() - os.path.getmtime(profile.rstrip("/\\") + ".watching") < WATCH_LIMIT
+    except OSError:
+        return False
+
+
+def _start_watcher(profile, name, gql_url):
+    """Start the detached watcher (the same program again with --watch-login) and return whether it was started. Detached: it must outlive this call, which returns right after
+    the window opens, and its standard streams go nowhere so the shell waiting for this process does not wait for it. It asks the host's job object to let it go if the job allows."""
+    if not _autoclose_wanted(name):
+        return False
+    cmd = [sys.executable, "-B", "-X", "utf8", os.path.join(os.path.dirname(os.path.abspath(__file__)), "einfo_submit.py"), "--watch-login", profile, name, gql_url]
+    for extra in (0x01000000, 0):    # CREATE_BREAKAWAY_FROM_JOB, then without it if the job refuses
+        try:
+            subprocess.Popen(cmd, creationflags=0x00000008 | 0x00000200 | extra, **_QUIET)   # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def _result_path(profile):
+    return profile.rstrip("/\\") + ".autoclose"
+
+
+def watch_main(profile, name, gql_url):
+    """The body of `einfo_submit.py --watch-login <profile> <Chrome|Edge> <GraphQL URL>`: at most one watcher per profile, never longer than WATCH_LIMIT, and its outcome
+    goes into a small file beside the profile (one word, no address) for the next cms_login to mention. Only a dedicated profile under the tool's own folder is ever acted on."""
+    claim = profile.rstrip("/\\") + ".watching"
+    if not _autoclose_wanted(name) or not _claim_launch(claim, grace=WATCH_LIMIT):
+        return None
+    result = "no-browser"
+    try:
+        deadline = time.time() + WATCH_START
+        pids = []
+        while not pids and time.time() < deadline:
+            pids = [pid for pid, headless in profile_processes(profile) if not headless]
+            if not pids:
+                time.sleep(0.5)
+        if pids:
+            result = watch_login(profile, name, gql_url, _read_bars(pids, WATCH_LIMIT))
+    finally:
+        try:
+            with open(_result_path(profile), "w") as f:
+                f.write(result)
+            os.remove(claim)
+        except OSError:
+            pass
+    return result
+
+
+def _gave_up_note(profile):
+    """One sentence for the person if the last watcher gave up (and forget it); an empty string otherwise."""
+    path = _result_path(profile)
+    try:
+        with open(path) as f:
+            gave_up = f.read().strip() == "timeout"
+        os.remove(path)
+    except OSError:
+        return ""
+    return GAVE_UP if gave_up else ""
+
+
 def open_login_window(gql_url):
-    """Open the dedicated browser window on the CMS home page and return without waiting for the login (MCP tools time out). Returns the instructions for the person."""
-    url = site_url(gql_url)
+    """Open the dedicated browser window on the CMS home page and return without waiting for the login (MCP tools time out). Returns the instructions for the person.
+    On Windows, with Chrome or Edge, a detached watcher closes the window by itself once the sign-in is done (#113); elsewhere the window is closed by the next call that needs the login."""
+    url = login_url(gql_url)
     name, exe, profile = browser()
     if name == "Firefox":          # the everyday Firefox: just open a tab, never close it and do not record the open time
+        if not _claim_launch(os.path.join(os.path.dirname(profile_dir("x")), "firefox-login.launching")):
+            return ("登入頁剛在你平常的 Firefox 開過了：請用那個分頁登入，不用再叫一次登入，也不會再多開頁面。")
         subprocess.Popen(_login_args(name, exe, profile, url), **_QUIET)
-        return ("已在你平常的 Firefox 開啟環資後台。請用 Google 登入，用自己的 e-info 帳號，看到後台畫面後"
+        return ("已在你平常的 Firefox 開啟環資後台。請用自己的 e-info 帳號登入，看到後台畫面後"
                 "回來繼續就好，不用關視窗。登入一次約管一天。")
+    gave_up = _gave_up_note(profile)
     if profile_in_use(profile, name):
-        return ("登入視窗已經開著了：請在那個 %s 視窗用 Google 登入後台，看到後台畫面後回來繼續就好，"
-                "工具會自己關掉那個視窗。" % name)
+        return gave_up + ("登入視窗已經開著了：請在那個 %s 視窗用 Google 登入後台，看到後台畫面後回來繼續就好。%s"
+                          % (name, DONE_NOTE if _watching(profile) else ASK_NOTE))
     os.makedirs(profile, mode=0o700, exist_ok=True)
+    if not _claim_launch(profile.rstrip("/\\") + ".launching"):
+        return gave_up + ("登入視窗剛開好（%s）：請在那個視窗用 Google 登入後台，不用再叫一次登入，也不會再多開頁面。%s"
+                          % (name, DONE_NOTE if _watching(profile) else ASK_NOTE))
     _name_profile(profile)         # confirmed above that it is not open, so the browser will not overwrite the rename
     subprocess.Popen(_login_args(name, exe, profile, url), **_QUIET)
     with open(_opened_marker(profile), "w") as f:
         f.write(str(time.time()))
+    watching = _start_watcher(profile, name, gql_url)     # after the marker: the watcher only acts on a window this tool recorded opening
     # The reply carries no URL: with one, the model would open it itself and colleagues would click the link in the conversation, opening it in an AI app's built-in browser, where a login cannot be read by the tool
-    return ("已開登入視窗（%s），沒跳到最前面的話看一下工作列（Mac 看 Dock）。請在那個視窗按 Google 登入、"
-            "用自己的 e-info 帳號登入，看到後台畫面後回來繼續就好，工具會自己關掉那個視窗。"
-            "只在這個視窗登入才算，別點對話裡的連結，也別在 AI 程式內建的瀏覽器登入。"
-            "瀏覽器問要不要同步或匯入資料，選不要。登入一次約管一天。" % name)
+    return gave_up + ("已開登入視窗（%s），沒跳到最前面的話看一下工作列（Mac 看 Dock）。請在那個視窗選自己的 e-info 帳號"
+                      "登入，看到後台畫面後回來繼續就好。%s"
+                      "只在這個視窗登入才算，別點對話裡的連結，也別在 AI 程式內建的瀏覽器登入。"
+                      "瀏覽器問要不要同步或匯入資料，選不要。登入一次約管一天。" % (name, DONE_NOTE if watching else ASK_NOTE))
 
 
 def read_cookie(gql_url, done=False):

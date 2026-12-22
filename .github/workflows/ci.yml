@@ -2,11 +2,11 @@ name: ci
 
 # Six pure-logic selfchecks, a dry-run of the submission template and the shell's selfcheck, with no network to the CMS
 # or einfo-dist and no CMS touched.
-# Purpose: turn "a regression blows up by itself" from "remember to run it by hand" into "always run before merging".
+# Started by hand only, to keep the Actions minutes for the release builds. The everyday pull request checks are run by the
+# maintainer's local script before merging, which runs these same jobs; this workflow is the last confirmation on a clean
+# runner, run on the commit about to be released: gh workflow run ci --ref <branch>
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 
 jobs:
   selfcheck:
@@ -65,20 +65,13 @@ jobs:
         run: node mcpb/server/index.js selfcheck
 
   commit-messages:
-    if: github.event_name == 'pull_request'
+    # A run started by hand has no pull request, so only the checker tests itself here. Pull request titles and commit
+    # messages are checked before merging by the local script (check_commit.py title and msg).
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - name: Commit message checker selftest
         run: python .githooks/check_commit.py selftest
-      - name: Pull request title
-        env:
-          TITLE: ${{ github.event.pull_request.title }}
-        run: python .githooks/check_commit.py title "$TITLE"
-      - name: Commits in this pull request
-        run: python .githooks/check_commit.py range "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"

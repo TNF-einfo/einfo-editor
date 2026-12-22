@@ -335,6 +335,19 @@ def _selfcheck():
     assert [b["text"] for b in cap["blocks"]] == ["甲。", "攝影：乙"] and em["0"]["data"]["desc"] == "甲。\n攝影：乙", em["0"]
     assert all(b["type"] == "unstyled" and b["entityRanges"] == [] for b in cap["blocks"]) and cap["entityMap"] == {}
     assert len({b["key"] for b in cap["blocks"]}) == 2 and em["1"]["data"]["captionRichText"] == {"blocks": [], "entityMap": {}}
+    # #107: the image link is the editor's image hyperlink (entity data url) and is also set on the source name in the caption; desc stays plain text
+    em = build_content([("p", "【圖片】a"), ("p", "【圖片】b"), ("p", "【圖片】c")],
+                       {0: (pic, "說明。\v圖片來源：某某臉書。", "https://example.com/s"), 1: (pic, "說明。", "https://example.com/t"),
+                        2: (pic, "來源：https://example.com/u", "https://example.com/v")})["entityMap"]
+    d0, d1, d2 = (em[k]["data"] for k in "012")
+    c0 = d0["captionRichText"]
+    assert d0["url"] == "https://example.com/s" and d0["desc"] == "說明。\n圖片來源：某某臉書。", d0
+    assert [b["entityRanges"] for b in c0["blocks"]] == [[], [{"key": 0, "offset": 5, "length": 4}]], c0
+    assert c0["blocks"][1]["text"][5:9] == "某某臉書" and c0["entityMap"] == {"0": {"type": "LINK", "mutability": "MUTABLE", "data": {"url": "https://example.com/s"}}}
+    assert d1["url"] == "https://example.com/t" and d1["captionRichText"]["entityMap"] == {}, d1
+    assert d2["url"] == "https://example.com/v" and d2["captionRichText"]["entityMap"] == {}, d2      # a source that is itself an address: not guessed
+    assert "url" not in build_content([("p", "【圖片】a")], {0: (pic, "甲")})["entityMap"]["0"]["data"]       # no link: the entity is as before
+    assert [M.source_span(x) for x in ("資料來源：甲乙。", "來源:甲", "圖片來源：", "沒有")] == [(5, 2), (3, 1), None, None]
     # A caption with no image before it stays in the body as written and is reported
     orphan = build_content([("p", "正文"), ("p", "【圖說】孤兒。攝影：丙")], {})
     assert [b["text"] for b in orphan["blocks"]] == ["正文", "【圖說】孤兒。攝影：丙"], orphan

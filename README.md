@@ -11,7 +11,9 @@ and never read member, donation, subscription or reading-history data.
   calls to it. It also runs the per-user Google sign-in used to read Google Docs (`mcpb/submit/gdoc_auth.mjs`).
 - `einfo_submit.py`, `submit_gdoc.py`, `cms.py`, `browser_session.py`: the submit program. It parses a Word file or a tab of the shared
   submission Google Doc, signs in to the CMS through a browser session, uploads photos and creates the draft.
-  `submit_docx.py` is the entry the shells run on Windows; it runs `einfo_submit.py`.
+  `submit_docx.py` is the entry the shells run on Windows; it runs `einfo_submit.py`. On Windows, `cms_login` also starts a detached watcher
+  (`einfo_submit.py --watch-login`, at most 10 minutes) that closes the dedicated Chrome or Edge login window once the sign-in is done;
+  `EINFO_NO_AUTOCLOSE=1` turns it off (spec 034).
 - `server.py`: the same tools as a plain Python MCP server, for development.
 - `cc_images.py`, `before_after.py`, `before_after_page.html`: image search and a before/after comparison page. The shell keeps the image
   tools off unless `EINFO_IMAGE_TOOLS=true`.
@@ -35,7 +37,7 @@ git config core.hooksPath .githooks
 Work against the test site. `einfo_submit.py` refuses to write anywhere else unless `EINFO_ALLOW_PROD=1` (`--prod`) is set, and that needs
 the maintainer's approval each time.
 
-Checks (the pre-push hook runs the first six; CI runs all of them, the last one on Node 18 and 22):
+Checks (the pre-push hook runs the first six; the `ci` workflow runs all of them, the last one on Node 18 and 22):
 
 ```sh
 python server.py selfcheck
@@ -50,9 +52,11 @@ python einfo_submit.py templates/交稿模板.docx --dry-run
 
 ## Contributing
 
-- Branch from `main`, keep the branch short-lived and open a pull request. CI has to pass before merging.
+- Branch from `main`, keep the branch short-lived and open a pull request. The checks above have to pass before merging. GitHub
+  does not run them on a pull request: the `ci` workflow is started by hand, and is run on the commit about to be released.
 - Commit messages and pull request titles use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) in English,
-  for example `fix(gdoc): keep captions with the image they follow`. The commit-msg hook and CI check this.
+  for example `fix(gdoc): keep captions with the image they follow`. The commit-msg hook checks commit messages;
+  check a pull request title with `python .githooks/check_commit.py title "<title>"`.
 - Write comments in English and explain why, not what. History belongs in commit messages and `CHANGELOG.md`.
 - Never commit `.env`, OAuth tokens, service-account keys or signing keys.
 - New tools stay draft-only and must not read member, donation, subscription or reading-history data.

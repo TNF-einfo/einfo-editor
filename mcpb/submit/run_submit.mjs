@@ -13,7 +13,7 @@ import { SCOPES } from "./gdoc_auth.mjs";
 // and the doc-reading access token and authorized account email (gdoc_auth.mjs) are added only for the tool that needs them.
 // System variables are passed through: without them Python or the browser cannot start, or the network (proxy, certificates) is unreachable.
 const PASS = new Set([
-  "CMS_GRAPHQL_URL", "EINFO_ALLOW_PROD", "EINFO_CHROME", "EINFO_CHROME_PROFILE",
+  "CMS_GRAPHQL_URL", "EINFO_ALLOW_PROD", "EINFO_CHROME", "EINFO_CHROME_PROFILE", "EINFO_NO_AUTOCLOSE",
   "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
   "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA",
   "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "COMMONPROGRAMW6432",

@@ -145,6 +145,8 @@ def _selfcheck():
                          for n in range(len(v["ids"]))})
             return data
         M.gql = fake_site
+        pauses, saved_sleep = [], M.time.sleep
+        M.time.sleep = pauses.append                # #91: no real waiting, and the pauses are counted
         kinds = lambda: [("dup" if "possibleDuplicates" in q else "probe" if "phash:" in q else "vec") for q, _ in asked]
         try:
             out = run_tool("check_similar_photos", json.dumps({"photo_ids": " 143000、143001，143002,999"}))
@@ -174,13 +176,19 @@ def _selfcheck():
                 except RuntimeError as e:
                     assert "1 到 20 個照片 id" in str(e), (bad, str(e))
             assert asked == [], asked                    # nothing invalid reaches the site
-            run_tool("check_similar_photos", json.dumps({"photo_ids": ",".join(str(i) for i in range(20)) + ",0,1"}))
+            assert pauses == [], pauses                  # three ids or fewer: one query, no pause
+            out = run_tool("check_similar_photos", json.dumps({"photo_ids": ",".join(str(i) for i in range(20)) + ",0,1"}))
+            # #91: 20 ids go to the site 3 at a time with a pause between, never all in one query; order and notes are kept
+            vecs = [v["ids"] for q, v in asked if "hasImageVector" in q]
+            assert [len(x) for x in vecs] == [3] * 6 + [2] and [i for x in vecs for i in x] == [str(i) for i in range(20)], vecs
+            assert pauses == [M.SIM_PAUSE] * 6 and [r["photo_id"] for r in out] == [str(i) for i in range(20)], (pauses, out)
+            assert all(r["note"].endswith(M.VEC_NONE) for r in out), out
             run_tool("check_similar_photos", json.dumps({"photo_ids": "123456789012"}))
             dups = [v for q, v in asked if "possibleDuplicates" in q]
             assert dups[0]["w"]["id"]["in"] == [str(i) for i in range(20)] and dups[1]["w"]["id"]["in"] == ["123456789012"], dups
             assert run_tool("check_similar_photos", json.dumps({"photo_ids": "999"})) == [] and kinds()[-1] == "dup"  # none on the site
         finally:
-            M.gql = saved_gql
+            M.gql, M.time.sleep = saved_gql, saved_sleep
         assert "查相似圖" in SPECS["submit_gdoc"]["description"] and "check_similar_photos" in SPECS["submit_gdoc"]["description"]
         for name, args, want in (("list_posts", {"n": 0}, "超出範圍"), ("list_posts", {"n": True}, "型別"),
                                  ("list_posts", {"n": 2.5}, "型別"), ("list_posts", {"state": 1}, "型別"),

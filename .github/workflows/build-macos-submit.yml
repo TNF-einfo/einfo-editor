@@ -5,6 +5,9 @@ name: build-macos-submit
 # These two are released to the public einfo-dist together with the Windows build, and the shell runs them only after downloading and verifying the signature.
 # Any account that can push to this repo decides the Mac binary's contents (CI builds the code on GitHub), so before a release the push activity
 # is compared and the run's headSha must equal the HEAD being released (freeze/release.py preflight).
+# It also runs in the maintainer's private packaging repository, when the organization's Actions minutes are used up: the commit
+#   being released is pushed there unchanged, and `preflight --mac-repo` reads the run from there, after checking that the
+#   repository is still private and that only maintainers can write to it. The other checks stay on this repository.
 #
 # Both arches run on macos-15 (GitHub reports macos-14 as "not supported") with a Python 3.11 installed by a pinned uv:
 #   arm64 natively; x64 (Intel runners are scarce, so as in data-shorts) as an x86_64 Python under Rosetta.

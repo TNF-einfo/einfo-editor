@@ -7,6 +7,7 @@ import os
 import einfo_submit as sd
 import sys
 import time
+import zipfile
 
 import submit_gdoc as M
 from submit_gdoc import (  # noqa: F401
@@ -135,6 +136,21 @@ def _selfcheck():
     assert g7["items"] == [("p", "【圖片】甲"), ("p", "【圖說】甲說明"), ("p", "【圖片】乙"), ("p", "【圖說】乙說明"), ("p", "【圖片】丙"),
                            ("p", "【圖說】丙說明"), ("p", "下一段。")], g7["items"]
     assert [x["media"] for x in g7["pairs"]] == ["k1", "k2", "k3"], g7["pairs"]
+    # The marker lines and a references heading written in one paragraph with soft line breaks (a blank line before the heading or not,
+    # the sources under it in the same paragraph or in the next ones) read as the same fields and heading as when typed with Enter
+    ref_items = [("p", "【圖片】甲"), ("p", "【圖說】甲說明"), ("p", "參考資料"), ("p", "來源一"), ("p", "來源二"), ("p", "來源三")]
+    for fields in ("【檔名】甲\v【圖說】甲說明\v\v參考資料", "【檔名】甲\v【圖說】甲說明\v參考資料"):
+        g9 = parse_gdoc({"tabs": [{"tabProperties": {"tabId": "t.s", "title": "鬆"}, "documentTab": {"body": {"content": [
+            p("主標", bold=True), p("", img="k1"), p(fields), p("來源一"), p("來源二"), p("來源三")]}, "inlineObjects": {"k1": {}}}}]}, "t.s")
+        assert g9["items"] == ref_items and [(x["name"], x["caption"]) for x in g9["pairs"]] == [("甲", "甲說明")], (g9["items"], g9["pairs"])
+    g9 = parse_gdoc({"tabs": [{"tabProperties": {"tabId": "t.s", "title": "鬆"}, "documentTab": {"body": {"content": [
+        p("主標", bold=True), p("", img="k1"), p("【檔名】甲\v【圖說】甲說明\v\v參考資料\v來源一\v來源二\v來源三")]},
+        "inlineObjects": {"k1": {}}}}]}, "t.s")
+    assert g9["items"] == ref_items and [(x["name"], x["caption"]) for x in g9["pairs"]] == [("甲", "甲說明")], (g9["items"], g9["pairs"])
+    g9 = parse_gdoc({"tabs": [{"tabProperties": {"tabId": "t.s", "title": "鬆"}, "documentTab": {"body": {"content": [
+        p("主標", bold=True), p("", img="k1"), p("【檔名】甲"), p("【圖說】甲說明"), p("參考資料"), p("來源一"), p("來源二"), p("來源三")]},
+        "inlineObjects": {"k1": {}}}}]}, "t.s")
+    assert g9["items"] == ref_items and [(x["name"], x["caption"]) for x in g9["pairs"]] == [("甲", "甲說明")], (g9["items"], g9["pairs"])
     # Without the title label: an image above the title takes no caption (the body's first paragraph stays in the body), and a caption
     # typed in the image's own paragraph after a soft line break is that image's caption, not body text
     img_first = lambda t, img: {"paragraph": {"paragraphStyle": {"namedStyleType": "NORMAL_TEXT"}, "elements": [
@@ -348,6 +364,47 @@ def _selfcheck():
     w = q["warnings"]
     assert "小標「＃小標」有 1 個連結不帶（只有正文帶連結），請到後台補" in w and "小標「二號」有 2 個連結不帶（只有正文帶連結），請到後台補" in w, w
     assert any(x.startswith("檔名與圖說「檔名：圖") and "有 1 個連結不帶" in x for x in w), w
+    # #106: lines that only say 首圖 and 內文 under the title are markers, not title candidates; the picture under 首圖 is the hero image
+    # (pre_objs), not body; the file-name line stays in the to-do as before; 內文 starts the body. A second hero picture is kept in order
+    qh = parse_gdoc(doc_of([p("標題："), p("主標"), para(run("首"), run("圖"), style="HEADING_3"), p(""), p("", img="h1"),
+                            p("檔名：首圖檔"), p("", img="h2"), para(run("\v內文"), style="HEADING_4"), p("第一段。"), p("", img="k1"),
+                            p("檔名：乙\v圖說：乙說明"), p("末段。")]), "t.l", "20260911")
+    assert qh["title_candidates"] == ["主標"] and qh["pre_objs"] == ["h1", "h2"], (qh["title_candidates"], qh["pre_objs"])
+    assert [t for _, t in qh["items"]] == ["第一段。", "【圖片】乙", "【圖說】乙說明", "末段。"] and [x["media"] for x in qh["pairs"]] == ["k1"], qh["items"]
+    assert qh["todo"] == ["標題後面的標註沒進內文，請在後台處理：檔名：首圖檔"] and not any("首圖" in x for x in qh["warnings"]), (qh["todo"], qh["warnings"])
+    qh = parse_gdoc(doc_of([p("標題："), p("主標"), p("代表圖："), p("", img="h1"), p("內文："), p("第一段。")]), "t.l", "20260911")
+    assert qh["title_candidates"] == ["主標"] and qh["pre_objs"] == ["h1"] and [t for _, t in qh["items"]] == ["第一段。"], qh["items"]
+    for word in ("頭圖", "主圖：", "封面圖"):        # the other words for the same marker line; the rule is named after the marker, a table keeps its own name
+        qh = parse_gdoc(doc_of([p("標題："), p("主標"), p(word), p("", img="h1"), p("內文"), p("第一段。")]), "t.l", "20260911")
+        assert qh["title_candidates"] == ["主標"] and qh["pre_objs"] == ["h1"] and qh["hero_from"] == "首圖標記", (word, qh["title_candidates"], qh["pre_objs"])
+    assert sd.hero_choice(dict(qh, pre_media=["a"], pairs=[{"idx": 1, "media": "a"}], zip=M._Blobs()), {1: ({"id": "P1"}, "")}) == ({"id": "P1"}, [], "首圖標記")
+    assert sd.hero_choice(dict(qh, pre_media=[], zip=M._Blobs()), {})[1] == ["首圖標記裡的圖沒有下載成功，請編輯自行設定 heroImage 與 og image"]
+    assert sd.hero_choice(dict(qh, hero_from="代表圖表格", pre_media=[], zip=M._Blobs()), {})[1][0].startswith("代表圖表格裡的圖")
+    # no 首圖 line: a lone 內文 line still ends the title area and an image above it stays in the body, as before
+    qh = parse_gdoc(doc_of([p("標題："), p("主標"), p("", img="b1"), p("內文"), p("第一段。")]), "t.l", "20260911")
+    assert qh["title_candidates"] == ["主標"] and qh["pre_objs"] == [] and qh["pairs"][0]["media"] == "b1", qh["pairs"]
+    # #107: a source-address line right under a caption (or the caption paragraph's last line) is that image's link, not body text and not caption
+    # text; it needs a caption before it, and "來源：URL" (the name is itself an address) is not guessed but left and listed for a person
+    q7 = parse_gdoc(doc_of([p("標題：測試"), p("", img="k1"), p("檔名：圖\v圖說：說明。圖片來源：某某"), p("來源網址：https://example.com/s"), p("正文。"),
+                           p("", img="k2"), p("檔名：乙\v圖說：甲。\v來源連結：https://example.com/t"),
+                           p("", img="k3"), p("檔名：丙"), p("來源網址：https://example.com/u"),
+                           p("", img="k4"), p("檔名：丁\v圖說：戊。"), p("資料來源：https://example.com/v"), p("正文二。"), p("來源網址：https://example.com/w")]),
+                   "t.l", "20260911")
+    assert [(x["caption"], x.get("link")) for x in q7["pairs"]] == [("說明。圖片來源：某某", "https://example.com/s"), ("甲。", "https://example.com/t"),
+                                                                    ("", None), ("戊。", None)], q7["pairs"]
+    assert [t for _, t in q7["items"] if not t.startswith("【")] == ["正文。", "來源網址：https://example.com/u", "資料來源：https://example.com/v", "正文二。",
+                                                                    "來源網址：https://example.com/w"], q7["items"]
+    w7 = q7["warnings"]
+    assert "第 1 張圖的來源網址設成這張圖的連結，圖說裡不印網址；也掛在圖說的來源名稱上" in w7, w7
+    assert "第 2 張圖的來源網址設成這張圖的連結，圖說裡不印網址；圖說沒有「圖片來源：某某」這類來源文字，請確認要不要補" in w7, w7
+    assert not any("連結不帶" in x for x in w7) and not any("example.com" in x for x in w7), w7
+    assert q7["todo"] == ["第 4 張圖下面的「資料來源」來源本身是網址，工具不猜連結要掛在哪，照原文留在內文，請到後台處理"], q7["todo"]
+    # #112: a paragraph starting with 說明： right after an image (or its file-name line) is the caption; after body text it stays body text
+    qe = parse_gdoc(doc_of([p("標題：測試"), p("", img="k1"), p("說明：甲說明。攝影：某某"), p("正文。"), p("說明：不是圖說"),
+                           p("", img="k2"), p("檔名：乙"), p("說明：乙說明"), p("", img="k3"), p("檔名：丙\v圖說：丙說明"), p("說明：也是內文")]),
+                   "t.l", "20260911")
+    assert [x["caption"] for x in qe["pairs"]] == ["甲說明。攝影：某某", "乙說明", "丙說明"], qe["pairs"]
+    assert [t for _, t in qe["items"] if not t.startswith("【")] == ["正文。", "說明：不是圖說", "說明：也是內文"], qe["items"]
     assert sum("不合格" in x for x in w) == 1 and "「壞」的連結網址不合格（ftp://z），已拿掉連結、文字照留" in w and sum("打不開" in x for x in w) == 1, w
     assert "javascript" not in "".join(w) and "docs.google.com" not in "".join(w) and "草稿搬了 2 個連結、0 段斜體" in w, w
     assert [k for k, _ in q["items"]] == ["h3", "h3", "p", "p", "p"] and sorted(q["spans"]) == [2], (q["items"], q["spans"])
@@ -658,6 +715,17 @@ def _selfcheck():
     assert [b["text"] for b in c["blocks"]] == ["甲", "乙"] and r["items"] == [("p", "正文")] and r["spans"] == {}, (c, r["items"])
     c, cw, r = sd.split_citations(mk([("p", "正文"), ("p", "參考資料\u000b某某"), ("p", "參考資料 某某")]))
     assert c is None and len(cw) == 2 and all("同一段就有內容" in x for x in cw), cw
+    # #104: one paragraph with several sources on soft-line-break lines is one entry per line, each with its own link; a bare web
+    # address line stays with the line above; blank lines go; a trailing break leaves no space behind
+    L1, L2, L3 = "甲站-首頁", "乙報（2025年1月2日），某篇名", "丙書\u000bhttps://example.com/c"
+    t = "\u000b".join([L1, L2, "", L3]) + "\u000b"
+    sp = [(3, 5, "link", "https://example.com/a"), (len(L1) + 1 + 12, len(L1) + 1 + len(L2), "link", "https://example.com/b"),
+          (len(L1) + len(L2) + 3 + 3, len(L1) + len(L2) + 3 + len(L3), "link", "https://example.com/c")]
+    c, cw, r = sd.split_citations({"items": [("p", "正文"), ("h3", "參考資料"), ("p", t)], "pairs": [], "spans": {2: sp}})
+    assert [b["text"] for b in c["blocks"]] == [L1, L2, "丙書 https://example.com/c"], [b["text"] for b in c["blocks"]]
+    assert [[(x["offset"], x["length"]) for x in b["entityRanges"]] for b in c["blocks"]] == [[(3, 2)], [(12, len(L2) - 12)], [(3, 21)]], c["blocks"]
+    assert [v["data"]["url"][-1] for v in c["entityMap"].values()] == ["a", "b", "c"] and r["items"] == [("p", "正文")], c["entityMap"]
+    assert cw == ["參考資料 3 筆放進「參考資料」欄位（3 個連結）；1 段裡有換行，一行當一筆（只有網址的那一行接在上一行後面），請核對筆數"], cw
     src = mk([("p", "正文"), ("h3", "參考資料"), ("p", "   "), ("p", "")])
     c, cw, r = sd.split_citations(src)
     assert c is None and r is src and cw == ["「參考資料」小標後面沒有可放進欄位的段落，照原樣留在正文"], cw
@@ -684,6 +752,62 @@ def _selfcheck():
                                  ("h3", "備用圖"), ("p", "R3（2026年1月1日），只有一筆不算")]))
     assert r["items"] == [("p", "正文"), ("p", R1), ("p", R2)] and "（4 段、0 張圖）" in cw[0], (r["items"], cw)
     assert [b["text"] for b in sd.split_citations(r)[0]["blocks"]] == [R1, R2]
+    # #122: spare pictures after the references stay out, heading and pictures; the report's to-do counts them
+    sp = {"items": [("p", "正文"), ("p", "【圖片】甲"), ("p", "參考資料"), ("p", R1), ("p", "圖片備選："), ("p", "【圖片】乙"), ("p", "【圖片】丙"),
+                    ("p", "【圖說】丙說")],
+          "pairs": [{"idx": 1, "name": "甲", "caption": "", "media": "k1"}, {"idx": 5, "name": "乙", "caption": "", "media": "k2"},
+                    {"idx": 6, "name": "丙", "caption": "丙說", "media": "k3"}],
+          "body_media": ["k1", "k2", "k3"], "images": {"k1": "u1", "k2": "u2", "k3": "u3"}, "meta": {}}
+    cw, r = sd.cut_workspace(sp)
+    assert cw == [] and r["items"] == sp["items"][:4] and r["body_media"] == ["k1"] and r["images"] == {"k1": "u1"}, (cw, r)
+    assert [x["media"] for x in r["pairs"]] == ["k1"] and r["spare"] == (2, 0) and len(sp["items"]) == 8, r
+    assert [b["text"] for b in sd.split_citations(r)[0]["blocks"]] == [R1] and sd.cut_workspace(r) == ([], r)
+    rep = {"warnings": []}
+    sd.submit_parsed(sp, rep, True)
+    assert rep["todo"] == ["有 2 張備選圖沒有上傳"] and rep["citations"] == 1 and [x["media"] for x in rep["images"]] == ["k1"], rep
+    assert not any("範圍裡有" in x or "備選" in x for x in rep["warnings"]), rep["warnings"]
+    # Without the heading nothing changes, and a sentence that starts with the words is not the heading
+    plain = mk([("p", "正文"), ("p", "參考資料"), ("p", R1), ("p", "圖片備選的做法，是編輯部多年來的習慣之一。")])
+    assert sd.cut_spare(plain) is plain
+    rep = {"warnings": []}
+    sd.submit_parsed(plain, rep, True)
+    assert "todo" not in rep, rep
+    # The section ends at the next known one: a dropdown note, a lookalike heading, references written after it; a working-area heading
+    # starts its own rule. Other text under the heading is left out and counted
+    for tail in ([("p", "（下拉註1）說明")], [("p", "延伸閱讀"), ("p", "某篇")], [("h3", "下一個小標"), ("p", "正文二")]):
+        left = sd.cut_spare(mk([("p", "正文"), ("p", "圖片備選"), ("p", "挑一張就好")] + tail))
+        assert left["items"] == [("p", "正文")] + tail and left["spare"] == (0, 1), got
+    cw, r = sd.cut_workspace(mk([("p", "正文"), ("p", "圖片備選："), ("p", "挑一張就好"), ("p", "參考資料"), ("p", R1), ("p", "關鍵字"), ("p", "鯨豚")]))
+    assert r["items"] == [("p", "正文"), ("p", "參考資料"), ("p", R1)] and "「關鍵字」以下" in cw[0], (r["items"], cw)
+    rep = {"warnings": []}
+    sd.submit_parsed(mk([("p", "正文"), ("p", "圖片備選"), ("p", "挑一張就好")]), rep, True)
+    assert "「圖片備選」底下的 1 段文字沒放進草稿，要用請自己貼進後台" in rep["warnings"] and "todo" not in rep, rep
+    # The same through the two parsers. Google Doc with a title label, then without one (the loose parse, where the paragraph under an image
+    # is its caption: the heading must not be taken for it)
+    q = parse_gdoc(doc_of([p("標題：測試"), p("正文"), p("", img="k1"), p("參考資料"), p(R1), p("圖片備選："), p("", img="k2")]), "t.l", "20260911")
+    cut = sd.cut_workspace(q)[1]
+    assert cut["items"] == [("p", "正文"), ("p", "【圖片】20260911連結_1"), ("p", "參考資料"), ("p", R1)] and cut["spare"] == (1, 0), cut
+    q = parse_gdoc(doc_of([p("測試標題"), p("這是一段夠長的正文，描述事情的經過與結果。"), p("", img="k1"), p("圖片備選："), p("", img="k2")]),
+                   "t.l", "20260911")
+    cut = sd.cut_workspace(q)[1]
+    assert cut["body_media"] == ["k1"] and cut["spare"] == (1, 0) and [x["caption"] for x in cut["pairs"]] == [""], cut
+    # .docx: the spare picture has no 【圖片】 line; it must not leave the marked body picture unpaired
+    w = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+    ns = (w + ' xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"'
+          ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"')
+    wp = lambda t, style="", rid="": "<w:p>%s<w:r>%s<w:t>%s</w:t></w:r></w:p>" % (
+        style and '<w:pPr><w:pStyle w:val="%s"/></w:pPr>' % style, rid and '<a:blip r:embed="%s"/>' % rid, t)
+    xml_body = "".join([wp("測試標題", "Heading2"), wp("正文"), wp("", rid="r1"), wp("【圖片】甲"), wp("參考資料"), wp(R1),
+                    wp("圖片備選："), wp("", rid="r2")])
+    blob = io.BytesIO()
+    with zipfile.ZipFile(blob, "w") as z:
+        z.writestr("word/document.xml", "<w:document %s><w:body>%s</w:body></w:document>" % (ns, xml_body))
+        z.writestr("word/styles.xml", '<w:styles %s><w:style w:styleId="Heading2"><w:name w:val="heading 2"/></w:style></w:styles>' % w)
+        z.writestr("word/_rels/document.xml.rels", '<Relationships><Relationship Id="r1" Target="media/a.png"/>'
+                                                   '<Relationship Id="r2" Target="media/b.png"/></Relationships>')
+    d = sd.parse_docx(blob)
+    assert d["items"] == [("p", "正文"), ("p", "【圖片】甲"), ("p", "參考資料"), ("p", R1)] and d["spare"] == (1, 0), d
+    assert d["body_media"] == ["word/media/a.png"] and [x["media"] for x in d["pairs"]] == ["word/media/a.png"], d
     # The docx path has no spans: the field gets the text only
     docx = mk([("p", "正文"), ("h2", "參考資料"), ("list", "甲 https://example.com/a"), ("list", "乙")])
     c, cw, r = sd.split_citations(docx)
@@ -916,6 +1040,7 @@ def _selfcheck():
                 os.environ[k] = v
     _selfcheck_template_v2()
     _selfcheck_originals_choice()
+    _selfcheck_hero_choice()
     _selfcheck_byline_plan()
     print("ok")
 
@@ -1064,6 +1189,73 @@ def _selfcheck_byline_plan():
     assert texts == ["示範小標", line, "第一段。"] and "removed" not in out["byline"], (texts, out["byline"])
     assert any("審校 李大華" in t for t in out["todo"]), out["todo"]
     print("byline plan ok")
+
+
+def _selfcheck_hero_choice():
+    """Spec 033: the hero image of a Google Doc comes from the 代表圖 table, else the body's first picture; made-up text and pictures only."""
+    txt = lambda t: {"paragraph": {"elements": [{"textRun": {"content": t}}]}}
+    img = lambda o: {"paragraph": {"elements": [{"inlineObjectElement": {"inlineObjectId": o}}]}}
+    cell = lambda *c: {"tableCells": [{"content": list(c)}]}
+    table = lambda *rows: {"table": {"tableRows": list(rows)}}
+    dtab = {"body": {"content": [table(cell(txt("編輯紀錄：\n"))), table(cell(txt("代表圖（編輯選，直接貼圖）：\n"), img("o1"), img("o2"))),
+                                 table(cell(txt("別的表格\n"), img("o9")))]}}
+    assert M._hero_table_objs(dtab) == ["o1", "o2"], M._hero_table_objs(dtab)      # only the 代表圖 table, in order
+    assert M._hero_table_objs({"body": {"content": [txt("沒有表格\n")]}}) == []
+    P = lambda **k: dict({"hero_gdoc": True, "pre_media": [], "zip": M._Blobs(), "pairs": []}, **k)
+    z = M._Blobs({"a.jpg": b"same", "b.jpg": b"same", "c.jpg": b"other"})
+    ph = {1: ({"id": "P1"}, ""), 2: ({"id": "P2"}, "")}
+    pairs = [{"idx": 1, "media": "c.jpg"}, {"idx": 2, "media": "b.jpg"}]
+    # table picture, same bytes as the second body picture (two inline objects): that body Photo, rule = table, extra picture noted
+    h, todo, rule = sd.hero_choice(P(zip=z, pre_media=["a.jpg", "c.jpg"], pairs=pairs), ph)
+    assert h == {"id": "P2"} and rule == "代表圖表格" and len(todo) == 1 and "還有 1 張" in todo[0], (h, todo, rule)
+    # table picture with no counterpart in the body: not guessed, listed as to-do
+    h, todo, rule = sd.hero_choice(P(zip=z, pre_media=["a.jpg"], pairs=[pairs[0]]), ph)
+    assert h is None and rule is None and "找不到對應" in todo[0], (h, todo, rule)
+    # empty table or no table: the body's first picture, and the rule says so
+    h, todo, rule = sd.hero_choice(P(zip=z, pairs=pairs), ph)
+    assert h == {"id": "P1"} and todo == [] and "內文第一張圖" in rule, (h, todo, rule)
+    # the table's picture was not downloaded: no other picture takes its place
+    h, todo, rule = sd.hero_choice(P(zip=z, pre_objs=["o1"], pairs=pairs), ph)
+    assert h is None and rule is None and "沒有下載成功" in todo[0], (h, todo, rule)
+    # no picture anywhere: nothing chosen, no to-do from here (submit_parsed adds the generic line)
+    assert sd.hero_choice(P(), {}) == (None, [], None)
+    # the same fields reach the draft: heroImage and ogImage are one Photo
+    f = sd.hero_fields(h or {"id": "P2"})
+    assert f["heroImage"] == f["ogImage"] == {"connect": {"id": "P2"}}, f
+    # bytes differ but it is the same picture recompressed (Google may re-encode a paste): spec 032's comparison matches it;
+    # another picture, or a file Pillow cannot read, does not
+    from io import BytesIO
+    from PIL import Image, ImageFilter, ImageOps
+    enc = lambda im, **k: (lambda b: (im.save(b, "JPEG", **k), b.getvalue())[1])(BytesIO())
+
+    def smooth(box):        # smooth colour with a little detail, like a photo (the shape tests/test_einfo_submit.py uses)
+        g = Image.linear_gradient("L").resize((900, 600))
+        return Image.merge("RGB", (g, ImageOps.invert(g).rotate(90).resize((900, 600)),
+                                   Image.effect_mandelbrot((900, 600), box, 60))).filter(ImageFilter.GaussianBlur(2))
+    ma, mb = smooth((-0.9, -0.4, -0.3, 0.0)), smooth((-1.5, -0.2, -0.9, 0.4))
+    zi = M._Blobs({"t.jpg": enc(ma, quality=95), "b.jpg": enc(ma, quality=80), "o.jpg": enc(mb, quality=95), "x.jpg": b"not an image"})
+    pp = [{"idx": 1, "media": "o.jpg"}, {"idx": 2, "media": "b.jpg"}]
+    h, todo, rule = sd.hero_choice(P(zip=zi, pre_media=["t.jpg"], pairs=pp), ph)
+    assert h == {"id": "P2"} and rule == "代表圖表格" and todo == [], (h, todo, rule)
+    h, todo, rule = sd.hero_choice(P(zip=zi, pre_media=["t.jpg"], pairs=[pp[0]]), ph)
+    assert h is None and "找不到對應" in todo[0], (h, todo)
+    h, todo, rule = sd.hero_choice(P(zip=zi, pre_media=["x.jpg"], pairs=pp), ph)
+    assert h is None and "找不到對應" in todo[0], (h, todo)
+    # a .docx (no hero_gdoc) never falls back to the body's first picture
+    assert sd.hero_choice({"pre_media": [], "pairs": pairs}, ph) == (None, [], None)
+    # a dry run lists the body's pictures only: the table picture is downloaded for a real run, not reported as an image of the draft
+    run = lambda t: {"textRun": {"content": t, "textStyle": {}}}
+    par = lambda *e: {"paragraph": {"paragraphStyle": {"namedStyleType": "NORMAL_TEXT"}, "elements": [x if isinstance(x, dict) else run(x) for x in e] + [run("\n")]}}
+    io_ = lambda o: {"inlineObjectElement": {"inlineObjectId": o}}
+    obj = lambda u: {"inlineObjectProperties": {"embeddedObject": {"imageProperties": {"contentUri": u}}}}
+    hero_tab = {"table": {"tableRows": [{"tableCells": [{"content": [par("代表圖（編輯選，直接貼圖）：", io_("h1"))]}]}]}}
+    body = [hero_tab, par("標題："), par("示範標題"), par("第一段。"), par(io_("o1")), par("檔名：甲圖"), par("圖說：甲說明。攝影：某某")]
+    doc = {"tabs": [{"tabProperties": {"tabId": "t.1", "title": "示範"}, "documentTab": {"body": {"content": body},
+           "inlineObjects": {"h1": obj("https://example.com/h1"), "o1": obj("https://example.com/o1")}}}]}
+    g = parse_gdoc(doc, "t.1", "20261201")
+    assert g["pre_objs"] == ["h1"] and set(g["images"]) == {"h1", "o1"}, (g["pre_objs"], g["images"])     # both are downloaded
+    rep = sd.submit_parsed(sd.cut_workspace(g)[1], {"warnings": [], "todo": [], "images": []}, True)
+    assert [i["media"] for i in rep["images"]] == ["o1"], rep["images"]
 
 
 def _selfcheck_originals_choice():
