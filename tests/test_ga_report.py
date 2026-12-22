@@ -55,9 +55,9 @@ def _selfcheck():
     def fake(b):
         calls.append(b)
         dims = tuple(d["name"] for d in b["dimensions"])
-        fl = b["dimensionFilter"]                         # every query keeps only the two production host names
-        assert fl == M.HOSTS or fl["andGroup"]["expressions"][0] == M.HOSTS, fl
-        user = None if fl == M.HOSTS else fl["andGroup"]["expressions"][1]
+        fl = b["dimensionFilter"]             # every query keeps only the production hosts and leaves out the 404 pages
+        assert fl == M.BASE or fl["andGroup"]["expressions"][0] == M.BASE, fl
+        user = None if fl == M.BASE else fl["andGroup"]["expressions"][1]
         flt = (user or {}).get("filter", {})
         if dims == ("pagePath",) + tuple(SEG) and user is None:   # the whole site by page: /node/9 is a bot on its own
             got = [(["/", "Taiwan", "1920x1080", "desktop"], [300, 40, 1400, 150]),
@@ -67,19 +67,19 @@ def _selfcheck():
             if flt.get("stringFilter"):                   # per-post stats: /node/<id> plus paths with text after the id
                 assert flt["stringFilter"]["matchType"] == "FULL_REGEXP", flt
                 pages.append((flt["stringFilter"]["value"], b["dateRanges"][0]))
-            got = {("pagePath",): [(["/node/7"], [1200, 100, 6000, 900]), (["/node/7%E6%96%87"], [5, 1, 25, 1])],
-                   ("pagePath",) + tuple(SEG): [(["/node/7", "Taiwan", "1920x1080", "desktop"], [1100, 90, 5900, 800]),
-                                                (["/node/7", "Singapore", "1920x1080", "desktop"], [100, 10, 100, 100])],
+            got = {("pagePath",) + tuple(SEG): [(["/node/7", "Taiwan", "1920x1080", "desktop"], [1100, 90, 5900, 800]),
+                                                (["/node/7", "Singapore", "1920x1080", "desktop"], [100, 10, 100, 100]),
+                                                (["/node/7%E6%96%87", "Singapore", "1920x1080", "desktop"], [5, 1, 25, 1])],
                    ("pagePath", "sessionDefaultChannelGroup", "sessionSource"): [
                        (["/node/7", "Organic Search", "google"], [800, 0, 0, 0]), (["/node/7", "Direct", "(direct)"], [300, 0, 0, 0]),
                        (["/node/7", "Referral", "環境資訊電子報"], [100, 0, 0, 0])]}[dims]
         elif dims == ():
-            m = [50, 10, 300, 40] if flt else [1000, 100, 1700, 500]
+            m = [50, 10, 300, 40] if flt else [250, 30, 400, 100]      # an ungrouped query misses what GA4 files under "(other)"
             return {"rows": [{"metricValues": [{"value": str(v)} for v in m]}], "rowCount": 1}
         elif dims == tuple(SEG):
-            got = seg[:1] if flt else seg
+            got = [(seg[0][0], [400, 60, 1500, 200]), (seg[1][0], [100, 10, 0, 50])] if flt else seg
         elif dims in (("pageTitle",), ("sessionSource",)):
-            got = [(["A"], [700, 50, 3900, 300]), (["B"], [300, 40, 400, 200])][:b["limit"]]
+            got = [(["A"], [700, 80, 1500, 350]), (["B"], [300, 20, 200, 150])][:b["limit"]]
         else:                                             # (dim, country, resolution, device) for the top values
             pats = [x["filter"]["stringFilter"] for x in user["orGroup"]["expressions"]]
             assert [(p["matchType"], p["value"]) for p in pats] == [("CONTAINS", "A"), ("CONTAINS", "B")], pats
@@ -92,13 +92,29 @@ def _selfcheck():
     lines = text.split("\n")
     # The site estimate also drops /node/9, a bot on its own page inside a human segment: views and engagement from the
     # human page rows (300, 1400 s), its users and sessions taken off the segment's (60-20, 200-50 of 500 sessions)
-    assert lines[0] == "11/16-11/22" and "暫定規則 2026-12-11b 版，本週排除 70% 的工作階段" in lines[1], lines[:2]
-    assert lines[2] == "首頁：50（400）；總瀏覽：1,000（300）；平均參與時間：17 秒（35 秒）", lines[2]
-    assert lines[4] == "A　700（400）｜1 分 18 秒（25 秒）" and lines[5] == "B　300（0）｜10 秒（0 秒）", lines[4:6]
+    assert lines[0] == "11/16-11/22" and "暫定規則 2026-12-11b 版，本週排除 70% 的工作階段" in lines[1] and lines[1].endswith("已排除找不到頁面）"), lines[:2]
+    assert lines[2] == "首頁：500（400）；總瀏覽：1,000（300）；平均參與時間：17 秒（35 秒）", lines[2]
+    assert lines[4] == "A　700（400）｜18 秒（25 秒）" and lines[5] == "B　300（0）｜10 秒（0 秒）", lines[4:6]
     assert lines[7:] == ["來源（瀏覽）", "A 700（400）", "B 300（0）"], lines[7:]
     assert all(b["metrics"] == [{"name": m} for m in MET] for b in calls)
-    assert sum(1 for b in calls if [d["name"] for d in b["dimensions"]] == SEG and b["dimensionFilter"] == M.HOSTS) == 2   # paged
+    assert sum(1 for b in calls if [d["name"] for d in b["dimensions"]] == SEG and b["dimensionFilter"] == M.BASE) == 2   # paged
     assert sum(1 for b in calls if [d["name"] for d in b["dimensions"]] == ["pagePath"] + SEG) == 2   # site by page, paged
+
+    # Raw and estimate come from the same segment rows. The ungrouped query (250 views here) misses what GA4 files under
+    # "(other)" (2025: 9.44 M views against 10.94 M grouped), so it is never the raw number: raw is the segment sum and the
+    # estimate cannot exceed it
+    raw, hum, share = M.total(fake, dt.date(2026, 11, 16), dt.date(2026, 11, 22))
+    assert raw == [1000, 100, 1700, 500] and hum[M.V] == 300 and all(h <= r for h, r in zip(hum, raw)), (raw, hum)
+    raw, hum, _ = M.total(fake, dt.date(2026, 11, 16), dt.date(2026, 11, 22), M.exact("pageTitle", HOME_TITLE))
+    assert raw[M.V] == 500 and hum[M.V] == 400, (raw, hum)
+
+    # 404 pages (title 找不到頁面｜環境資訊中心, mostly /search/google/<word>) are filtered out of every query: totals, home page,
+    # top ten and sources alike, since they all go through body(). The filter must match them and no real title
+    nf = M.NOT_FOUND["notExpression"]["filter"]["stringFilter"]
+    assert nf["matchType"] == "BEGINS_WITH" and "找不到頁面｜環境資訊中心".startswith(nf["value"])
+    assert not any(t.startswith(nf["value"]) for t in ("環境資訊中心", "時事新聞 - 環境資訊中心", "找不到的海龜 - 環境資訊中心"))
+    assert M.body(dt.date(2026, 11, 16), dt.date(2026, 11, 22), ["pageTitle"], M.exact("pagePath", "/x"))["dimensionFilter"] \
+        == {"andGroup": {"expressions": [M.BASE, M.exact("pagePath", "/x")]}}
 
     assert taipei_day("2026-11-15T16:30:00.000Z") == dt.date(2026, 11, 16)
     p = {"id": "7", "title": "T", "publishTime": "2026-11-16T02:00:00.000Z", "otherByline": "",
@@ -231,10 +247,10 @@ def _selfcheck():
         except RuntimeError:
             pass
     got = free_ga(fake, dt.date(2026, 11, 16), dt.date(2026, 11, 22), [], "/node/7").split("\n")
-    assert got[2] == "/node/7｜瀏覽 50（400）｜使用者 10｜工作階段 40｜平均參與時間 30 秒", got
+    assert got[2] == "/node/7｜瀏覽 500（400）｜使用者 70｜工作階段 250｜平均參與時間 21 秒", got
     got = free_ga(fake, dt.date(2026, 11, 16), dt.date(2026, 11, 22), ["pageTitle"]).split("\n")
-    assert got[2:] == ["A｜瀏覽 700（400）｜使用者 50｜工作階段 300｜平均參與時間 1 分 18 秒",
-                       "B｜瀏覽 300（0）｜使用者 40｜工作階段 200｜平均參與時間 10 秒"], got
+    assert got[2:] == ["A｜瀏覽 700（400）｜使用者 80｜工作階段 350｜平均參與時間 18 秒",
+                       "B｜瀏覽 300（0）｜使用者 20｜工作階段 150｜平均參與時間 10 秒"], got
     got = free_sc(fake_sc, dt.date(2026, 11, 16), dt.date(2026, 11, 22), [], "/node/7").split("\n")
     assert got[1] == "q｜點擊 3｜曝光 40｜點閱率 5.0%｜平均排名 3.2", got
     # Outside text stays on its own report line: a query cannot forge a fence, the closing note or a row of numbers

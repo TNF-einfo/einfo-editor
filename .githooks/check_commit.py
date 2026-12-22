@@ -1,8 +1,8 @@
 """Commit message checks for this repository: English Conventional Commits.
 
     python .githooks/check_commit.py msg <commit-message-file>   # commit-msg hook
-    python .githooks/check_commit.py title "<pull request title>"  # CI, pull request title
-    python .githooks/check_commit.py range <base-sha> <head-sha>   # CI, every commit in a pull request
+    python .githooks/check_commit.py title "<pull request title>"  # a pull request title, before merging
+    python .githooks/check_commit.py range <base-sha> <head-sha>   # every commit in a range
     python .githooks/check_commit.py selftest
 
 Rules: the title is `type(scope): summary` or `type: summary` (an optional `!` marks a breaking change), at most 72 characters,

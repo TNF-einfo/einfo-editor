@@ -3,7 +3,8 @@
 #
 # Why this exists: on the GitHub Free plan a private repo has **no branch protection**,
 # so "CI must be green to merge" cannot be required on the server. The gate is therefore moved earlier, to **before the push, locally**.
-# CI still runs (only a clean environment catches dependency problems, such as an mcp major-version break), and the two complement each other.
+# GitHub's `ci` workflow is started by hand (before a release), so nothing runs there on a push or a pull request: run the full checks
+# locally before merging. A clean environment is still what catches dependency problems, such as an mcp major-version break.
 #
 # Enable: git config core.hooksPath .githooks
 # To bypass (rare cases): git push --no-verify

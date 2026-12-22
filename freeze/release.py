@@ -1,7 +1,9 @@
 """Release the submit binary to the public einfo-dist.
 
     python freeze/release.py keygen [key file]                  # make the signing key (password-protected PEM) and print the public key to paste into the shell
-    python freeze/release.py preflight --mac-run <run id>       # preflight: working tree, whether HEAD is pushed, the Mac CI headSha, push activity
+    python freeze/release.py pack-check [shell folder]          # before `mcpb pack`: stop when node_modules or a local JSON file is missing
+    python freeze/release.py preflight --mac-run <run id> [--mac-repo owner/repo]   # preflight: working tree, whether HEAD is pushed, the Mac CI headSha, push activity
+                                                                       # (--mac-repo: the run is in the packaging repository; it must be private and writable by maintainers only)
     python freeze/release.py scan <file or folder...>           # secret scan: unpack PyInstaller archives and zips and scan every entry, printing only hit or no hit, never values
     python freeze/release.py manifest <release folder> --cms-site {test,prod} [--min-shell X] [--shell-latest X] [--disabled text]   # make latest.json (min_shell defaults to 0.10.0 and may not be lower; prod needs >= 0.11.0;
                                                                        # shell_latest defaults to the shell in mcpb/manifest.json; a lower one, not below min_shell, silences the reinstall reminder)
@@ -18,6 +20,7 @@ Run them in PowerShell or Windows Terminal; a Git Bash window does not count as 
 """
 import argparse
 import base64
+import contextlib
 import datetime
 import hashlib
 import io
@@ -34,10 +37,13 @@ import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 REPO = "TNF-einfo/einfo-cms-mcp"
+# The only repositories preflight reads a Mac build run from. The second is a private copy of REPO under the maintainer's own
+# account, where build-macos-submit runs when the organization's Actions minutes are used up
+MAC_REPOS = (REPO, "gassao1998/einfo-cms-mcp-macbuild")
 DIST_REPO = "TNF-einfo/einfo-dist"
 DIST_URL = "https://github.com/" + DIST_REPO
 PUBLIC_REPO = "TNF-einfo/einfo-editor"        # the public source: each release's tracked files, exported as one commit
-# Only these accounts are allowed in the push activity (release step 0). An account without two-step verification that pushed also stops the release for a check
+# Only these accounts are allowed in the push activity and as writers of the packaging repository (release step 0). An account without two-step verification that pushed also stops the release for a check
 MAINTAINERS = {"gassao1998"}
 WIN_ZIP = "einfo-submit-windows-x64-py.zip"   # official embeddable Python + packages + sources, assembled by freeze/build_win_py.py
 # File names and keys must match the shell's assetName and platformKey (mcpb/submit/update.mjs; --selftest cross-checks with node)
@@ -343,9 +349,26 @@ def scan(paths, canary=CANARY):
     return bad
 
 
+# ---------- Before packing the shell ----------
+def pack_missing(folder):
+    """What `mcpb pack` needs in the shell folder and would silently leave out: none of it is in git. An emptied node_modules counts."""
+    folder = pathlib.Path(folder)
+    deps = json.loads((folder / "package.json").read_text(encoding="utf-8"))["dependencies"]
+    need = ["node_modules/%s/package.json" % d for d in deps] + ["submit/oauth_client.json", "submit/report_config.json"]
+    return [n for n in need if not (folder / n).is_file()]
+
+
+def pack_check(folder):
+    missing = pack_missing(folder)
+    if missing:
+        die("do not pack, missing from %s: %s" % (folder, ", ".join(missing)))
+    print("pack check ok: %s" % folder)
+
+
 # ---------- Preflight ----------
-def preflight_problems(status, pushed, head, run_info, activities, since, maintainers=MAINTAINERS):
-    """Pure judgment: returns the reasons to stop (release step 0). The pusher is the login GitHub recorded, which the git author field cannot forge."""
+def preflight_problems(status, pushed, head, run_info, activities, since, maintainers=MAINTAINERS, mac_copy=None):
+    """Pure judgment: returns the reasons to stop (release step 0). The pusher is the login GitHub recorded, which the git author field cannot forge.
+    mac_copy is None when the Mac run is in REPO, otherwise (repository, is it private, logins that can write to it)."""
     out = []
     if status.strip():
         out.append("working tree is not clean")
@@ -360,22 +383,39 @@ def preflight_problems(status, pushed, head, run_info, activities, since, mainta
                         and ((a.get("actor") or {}).get("login") not in maintainers)})
     if strangers:
         out.append("accounts other than the maintainers have pushed since the last release: %s" % ", ".join(strangers))
+    if mac_copy:
+        repo, private, writers = mac_copy
+        if not private:
+            out.append("%s is not private" % repo)
+        others = sorted(set(writers) - set(maintainers))
+        if not writers:
+            out.append("could not see who can write to %s" % repo)
+        elif others:
+            out.append("accounts other than the maintainers can write to %s: %s" % (repo, ", ".join(others)))
     return out
 
 
-def preflight(mac_run):
+def preflight(mac_run, mac_repo=REPO, run=run):
     status = run("git", "status", "--porcelain")
     head = run("git", "rev-parse", "HEAD")
     run("git", "fetch", "--quiet", "origin")
-    pushed = bool(run("git", "branch", "-r", "--contains", head))
-    info = json.loads(run("gh", "run", "view", str(mac_run), "--repo", REPO, "--json", "headSha,conclusion,workflowName"))
+    # origin only: a second remote (the packaging repository) must not make a HEAD that REPO does not have look pushed
+    pushed = bool(run("git", "branch", "-r", "--list", "origin/*", "--contains", head))
+    info = json.loads(run("gh", "run", "view", str(mac_run), "--repo", mac_repo, "--json", "headSha,conclusion,workflowName"))
+    mac_copy = None
+    if mac_repo != REPO:
+        private = run("gh", "api", "repos/%s" % mac_repo, "--jq", ".private") == "true"
+        writers = run("gh", "api", "--paginate", "repos/%s/collaborators?per_page=100" % mac_repo, "--jq",
+                      ".[] | select(.permissions.push) | .login").split()
+        mac_copy = (mac_repo, private, writers)
     since = run("gh", "api", "repos/%s/releases" % DIST_REPO, "--jq",
                 '[.[] | select(.tag_name | startswith("pipeline-v"))][0].published_at')
     since = None if since in ("", "null") else since
     lines = run("gh", "api", "--paginate", "repos/%s/activity?per_page=100" % REPO, "--jq", ".[]")
     activities = [json.loads(ln) for ln in lines.splitlines() if ln.strip()]
-    problems = preflight_problems(status, pushed, head, info, activities, since)
-    print("HEAD %s; Mac CI run %s; %d push records (%s)" % (head[:12], mac_run, len(activities), "since %s" % since if since else "from the beginning"))
+    problems = preflight_problems(status, pushed, head, info, activities, since, mac_copy=mac_copy)
+    print("HEAD %s; Mac CI run %s from %s; %d push records (%s)" % (head[:12], mac_run, mac_repo, len(activities),
+                                                                    "since %s" % since if since else "from the beginning"))
     if problems:
         die("; ".join(problems))
     print("all preflight checks passed")
@@ -542,6 +582,23 @@ def _selftest():
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     with tempfile.TemporaryDirectory() as d:
         d = pathlib.Path(d)
+        # Before packing: every missing file is named and the command stops; complete passes. An emptied node_modules is missing too
+        shell = d / "mcpb"
+        (shell / "node_modules" / "zod").mkdir(parents=True)
+        (shell / "submit").mkdir()
+        (shell / "package.json").write_text('{"dependencies": {"zod": "1", "@a/b": "1"}}', encoding="utf-8")
+        need = ["node_modules/zod/package.json", "node_modules/@a/b/package.json", "submit/oauth_client.json", "submit/report_config.json"]
+        assert pack_missing(shell) == need, pack_missing(shell)
+        try:
+            main(["pack-check", str(shell)])
+            raise AssertionError("packing was not stopped")
+        except SystemExit as e:
+            assert all(n in str(e) for n in need), e
+        for n in need:
+            (shell / n).parent.mkdir(parents=True, exist_ok=True)
+            (shell / n).write_text("{}", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            main(["pack-check", str(shell)])
         # A password-protected private key cannot be loaded without the passphrase or with a wrong one; an existing file is not overwritten; a too-short passphrase is rejected
         pw = b"correct horse battery staple"
         x = keygen(str(d / "k.pem"), pw)
@@ -686,6 +743,57 @@ def _selftest():
             base = dict(status="", pushed=True, head="h", run_info=run_ok, activities=act, since="2026-10-15T00:00:00Z")
             got = preflight_problems(**dict(base, **args))
             assert any(want in p for p in got), (args, got)
+        # Where the Mac run comes from. gh and git are faked, so what preflight asks and what it does with the answers are both checked
+        copy = MAC_REPOS[1]
+
+        def ask(mac_repo, private="true", writers="gassao1998"):
+            calls = []
+
+            def fake(*cmd):
+                calls.append(cmd)
+                if cmd[0] == "git":
+                    return {"status": "", "rev-parse": "h", "fetch": "", "branch": "  origin/main"}[cmd[1]]
+                if cmd[1] == "run":
+                    return json.dumps(run_ok)
+                if cmd[2] == "repos/%s/releases" % DIST_REPO:
+                    return ""
+                if cmd[2] == "repos/%s" % copy:
+                    return private
+                if "/collaborators" in cmd[3]:
+                    return writers
+                assert cmd[3] == "repos/%s/activity?per_page=100" % REPO, cmd          # push records always come from REPO
+                return json.dumps(act[0])
+            out = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out):
+                    preflight("1", mac_repo, run=fake)
+                stopped = ""
+            except SystemExit as e:
+                stopped = str(e)
+            assert [c[c.index("--repo") + 1] for c in calls if c[:3] == ("gh", "run", "view")] == [mac_repo], calls
+            assert ("git", "branch", "-r", "--list", "origin/*", "--contains", "h") in calls, calls
+            return stopped, out.getvalue(), [c for c in calls if copy in " ".join(c) and c[:2] == ("gh", "api")]
+
+        stopped, out, asked = ask(REPO)                              # the organization's repository: nothing extra is asked
+        assert not stopped and "from %s;" % REPO in out and not asked, (stopped, out, asked)
+        stopped, out, asked = ask(copy)
+        assert not stopped and "from %s;" % copy in out and len(asked) == 2, (stopped, out, asked)
+        for answers, want in ((dict(private="false"), "not private"), (dict(writers="gassao1998\nsomeone"), "can write to %s: someone" % copy),
+                              (dict(writers=""), "could not see who can write")):
+            stopped = ask(copy, **answers)[0]
+            assert want in stopped, (answers, stopped)
+        # The command line: no --mac-repo means REPO, and a repository outside the list is refused before anything is asked
+        seen, real = [], preflight
+        globals()["preflight"] = lambda *a: seen.append(a)
+        try:
+            main(["preflight", "--mac-run", "1"])
+            main(["preflight", "--mac-run", "1", "--mac-repo", copy])
+        finally:
+            globals()["preflight"] = real
+        assert seen == [("1", REPO), ("1", copy)], seen
+        r = subprocess.run([sys.executable, __file__, "preflight", "--mac-run", "1", "--mac-repo", "someone/einfo-cms-mcp"],
+                           capture_output=True, timeout=60)
+        assert r.returncode != 0 and b"--mac-repo" in r.stderr and b"invalid choice" in r.stderr, r.stderr[-300:]
         # Secret scan: patterns match only real keys (a PEM header followed by content, JSON's "private_key":), not mentions in code; hits return labels and locations, never values
         # Key-shaped fixtures are built from two parts, so secret scanners reading this source (pre-push gates, GitHub's) do not flag them
         secret = b"value-that-must-not-print-1234"
@@ -738,8 +846,11 @@ def main(argv=None):
     sub = p.add_subparsers(dest="cmd")
     s = sub.add_parser("keygen")
     s.add_argument("path", nargs="?", default=DEFAULT_KEY)
+    s = sub.add_parser("pack-check")
+    s.add_argument("folder", nargs="?", default=ROOT / "mcpb", type=pathlib.Path)
     s = sub.add_parser("preflight")
     s.add_argument("--mac-run", required=True)
+    s.add_argument("--mac-repo", default=REPO, choices=MAC_REPOS, help="repository the Mac run is in (default: %(default)s)")
     s = sub.add_parser("scan")
     s.add_argument("paths", nargs="+")
     s.add_argument("--canary", default=CANARY)
@@ -765,8 +876,10 @@ def main(argv=None):
     if a.cmd == "keygen":
         x = keygen(a.path, ask_passphrase("New passphrase (at least %d characters, store it in a password manager): " % MIN_PASSPHRASE, confirm=True))
         print("Private key: %s\nPublic key x (paste into RELEASE_PUBKEY_X in mcpb/submit/update.mjs; a new shell must be released): %s" % (a.path, x))
+    elif a.cmd == "pack-check":
+        pack_check(a.folder)
     elif a.cmd == "preflight":
-        preflight(a.mac_run)
+        preflight(a.mac_run, a.mac_repo)
     elif a.cmd == "scan":
         paths = [str(f) for x in a.paths for f in (sorted(pathlib.Path(x).iterdir()) if os.path.isdir(x) else [pathlib.Path(x)])
                  if f.is_file()]

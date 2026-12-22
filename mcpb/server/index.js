@@ -226,8 +226,8 @@ if (process.argv[2] === "selfcheck") {
   // Child-process env allowlist: the doc-reading key is not passed, system variables and those submit needs are, and the token is added only when required
   // A CMS password or email left in the environment is never passed on: there is no password login
   const kid = childEnv({ GDOC_ACCESS_TOKEN: "t" }, { PATH: "p", Path2: "x", GDOC_KEY_JSON: "k", GDOC_KEY_FILE: "f", CMS_PASSWORD: "pw",
-    CMS_EMAIL: "a@b.c", EINFO_CHROME: "", SystemRoot: "C:\\Windows", HTTPS_PROXY: "h", DISCORD_TOKEN: "d" });
-  check(JSON.stringify(kid) === '{"PATH":"p","EINFO_CHROME":"","SystemRoot":"C:\\\\Windows","HTTPS_PROXY":"h","GDOC_ACCESS_TOKEN":"t"}',
+    CMS_EMAIL: "a@b.c", EINFO_CHROME: "", EINFO_NO_AUTOCLOSE: "1", SystemRoot: "C:\\Windows", HTTPS_PROXY: "h", DISCORD_TOKEN: "d" });
+  check(JSON.stringify(kid) === '{"PATH":"p","EINFO_CHROME":"","EINFO_NO_AUTOCLOSE":"1","SystemRoot":"C:\\\\Windows","HTTPS_PROXY":"h","GDOC_ACCESS_TOKEN":"t"}',
     "環境變數白名單：" + JSON.stringify(kid));
   // Fill in system folders when the host's environment is too sparse (Windows); existing ones are untouched (a different case counts as present); other platforms are unchanged
   const sd = withSystemDirs({ PATH: "p" }, "win32", "C:\\Users\\user");

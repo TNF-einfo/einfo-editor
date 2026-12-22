@@ -280,6 +280,8 @@ VEC_FOUND = "向量相似的照片 %d 張：Photo %s，請到後台核對"
 VEC_NONE = "沒有向量相似的照片"
 VEC_PENDING = "這張還沒有向量（站方上傳後要幾分鐘才算），向量相似晚點再查"
 VEC_OFF = "後台沒開照片比對，查不到向量相似的照片"
+# Production, 12-17: 13 ids in one query ran the site's connection pool dry (limit 7); batches of 3, 3 s apart, all succeeded (#91)
+SIM_BATCH, SIM_PAUSE = 3, 3
 
 
 def check_similar_photos(photo_ids):
@@ -307,6 +309,15 @@ def _vector_similar(ids):
         if not re.search(r"phash|PhotoWhereInput", str(e), re.I):
             raise                          # another failure is not the switch being off: the tool says what it was
         return {i: ([], VEC_OFF) for i in ids}
+    out = {}
+    for start in range(0, len(ids), SIM_BATCH):
+        if start:
+            time.sleep(SIM_PAUSE)
+        out.update(_vector_batch(ids[start:start + SIM_BATCH]))
+    return {i: out[i] for i in ids}
+
+
+def _vector_batch(ids):
     args = ", ".join("$i%d: ID!" % n for n in range(len(ids)))
     body = " ".join("s%d: similarPhotos(id: $i%d){ id name resized{ w800 } }" % (n, n) for n in range(len(ids)))
     data = gql("query($ids: [ID!], %s){ photos(where:{id:{in:$ids}}){ id hasImageVector } %s }" % (args, body),
@@ -377,8 +388,9 @@ SPECS = {
             "【登入環資後台】：後台改成 Google 登入後，上稿與看草稿都要先登入（登入一次約管一天）。"
             "這支會先查：還在登入中就直接回帳號名字、不開視窗；沒登入或過期了，才跳出一個專用的瀏覽器視窗開到環資後台"
             "（照電腦預設的瀏覽器挑 Chrome、Edge 或 Firefox）。"
-            "請使用者在那個視窗按 Google 登入、用自己的 e-info 帳號登入，看到後台畫面後回來說一聲；"
-            "瀏覽器問要不要同步就選不要。使用者說登入好了，就帶 done=true 再叫這支：工具會關掉那個視窗、確認登入並回帳號名字，"
+            "請使用者在那個視窗按 Google 登入、用自己的 e-info 帳號登入；Windows 的 Chrome、Edge 登入完成後，標題有「環資編輯助手」的那個視窗會自己關掉（其他瀏覽器視窗不受影響），"
+            "Mac 與其他情況要看到後台畫面後回來說一聲；瀏覽器問要不要同步就選不要。"
+            "使用者說登入好了，就帶 done=true 再叫這支：工具會把還沒關的視窗關掉、確認登入並回帳號名字，"
             "之後再叫原本的工具。回「登入用的瀏覽器還開著」就請他把那個視窗整個關掉再試。"
             "不要自己用瀏覽器工具開環資後台，也不要叫使用者點對話裡的連結：在別的瀏覽器登入，工具讀不到。"
             "其他工具回「還沒登入」「已過期」「不認得這次登入」時就叫這支。回傳的文字請原樣轉述。"

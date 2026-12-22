@@ -10,6 +10,7 @@ model in between**. This can run as a plain CLI (no model involved); the MCP too
     python einfo_submit.py --tool list_posts '{"n": 5}'   # for the MCP shell: the four tools in cms.TOOLS (including submit_gdoc), prints one line of JSON
     python einfo_submit.py --list-tools           # for the shell: tool list, descriptions and input JSON Schemas, one line of JSON
     python einfo_submit.py --version              # this binary's version (separate from the shell's version)
+    python einfo_submit.py --watch-login <profile> <Chrome|Edge> <GraphQL URL>   # internal: the detached watcher that closes the login window after the sign-in (Windows)
 
 The format rules are based on real submissions and articles on the production site: see templates/README.md.
 Exceptions outside the format (tables, several hero images, image count not matching marker count) are
@@ -33,7 +34,7 @@ from xml.etree import ElementTree as ET
 import style_check
 
 # The submit binary's version: this is what latest.json on einfo-dist states, and the shell compares against it. The shell's version is the manifest's version; the two are separate
-VERSION = "0.20.0"
+VERSION = "0.21.0"
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
@@ -102,13 +103,15 @@ def parse_docx(path):
     body = ET.fromstring(z.read("word/document.xml")).find(W + "body")
 
     in_body, title, meta = False, None, {}
-    pre_media, body_media, items = [], [], []
+    pre_media, found, items = [], [], []     # found: (body picture, index of the item it sits in or under)
     for el in body:
         if el.tag == W + "tbl":
             # Tables are not forced into body text; a leading table (the hero-image cell) only yields its images
-            (body_media if in_body else pre_media).extend(_media_of(el, rels))
             if in_body:
+                found += [(m, len(items)) for m in _media_of(el, rels)]
                 items.append(("table", "[表格：請人工處理]"))
+            else:
+                pre_media.extend(_media_of(el, rels))
             continue
         if el.tag != W + "p":
             continue
@@ -127,12 +130,20 @@ def parse_docx(path):
                 continue
             pre_media.extend(_media_of(el, rels))
             continue
-        body_media.extend(_media_of(el, rels))
-        if not text or any(x in text[:12] for x in NOISE):
+        skip = not text or any(x in text[:12] for x in NOISE)
+        found += [(m, len(items) - skip) for m in _media_of(el, rels)]
+        if skip:
             continue           # drop empty paragraphs (a Google export can have dozens) and noise
         kind = ("h" + level if level else
                 "list" if el.find("./" + W + "pPr/" + W + "numPr") is not None else "p")
         items.append((kind, text))
+
+    # Spare pictures (#122) leave here, by position and before pairing: they often have no 【圖片】 line, and counting them would leave
+    # every body picture unpaired
+    gone = _spare_items(items)
+    body_media = [m for m, at in found if at not in gone]
+    spare = (len({m for m, at in found if at in gone} - set(body_media)), _text_count(items, {x for x in gone if not _spare(*items[x])}))
+    items = [x for i, x in enumerate(items) if i not in gone]
 
     # The image count is the deduplicated order of appearance and **counts body images only** (the leading hero image is not in the count)
     parsed = {
@@ -142,6 +153,7 @@ def parse_docx(path):
         "pre_media": list(dict.fromkeys(pre_media)),
         "body_media": list(dict.fromkeys(body_media)),
         "styles_seen": styles_seen,
+        "spare": spare,
         "zip": z,
     }
     parsed["pairs"] = _pair_images(items, parsed["body_media"])
@@ -173,8 +185,26 @@ def _key(seed, n):
     return hashlib.md5(("%d:%s" % (n, seed)).encode("utf-8")).hexdigest()[:5]
 
 
+SOURCE_TEXT = re.compile(r"(?:圖片來源|資料來源|來源)\s*[:：]\s*")
+
+
+def source_span(line):
+    """(offset, length) of the source name in a caption line ("圖片來源：某某" -> the 某某), or None when the line has none or the name is
+    itself a web address (not guessed). Closing sentence marks are not part of the name."""
+    m = SOURCE_TEXT.search(line)
+    if not m:
+        return None
+    end = len(line.rstrip("。.，,；;、 　"))
+    if end <= m.end() or re.match(r"https?://", line[m.end():], re.I):
+        return None
+    return m.end(), end - m.end()
+
+
 def build_content(items, photos, spans=None, markers=True):
-    """items + {item index: (photo, caption)} -> Draft.js raw state.
+    """items + {item index: (photo, caption[, image link])} -> Draft.js raw state.
+
+    The image link is the editor's image hyperlink (entity data `url`, which eic-web's image-block wraps around the picture). The caption
+    stays plain text; the link is also set on the source name in the caption ("圖片來源：某某") when the caption has one (#107).
 
     spans = {item index: [(start, end, kind, value)]} in code points, kind "link" (value = checked URL) or "italic".
     Each link becomes a LINK entity sharing the `ei` counter with the images; the docx path passes no spans."""
@@ -187,12 +217,19 @@ def build_content(items, photos, spans=None, markers=True):
         if markers and text.startswith("【圖片】"):      # markers=False (the citations field): such text is plain text
             nxt = items[idx + 1][1] if idx + 1 < len(items) else ""
             if idx in photos:
-                photo, caption = photos[idx]
+                photo, caption, *more = photos[idx]
+                link = more[0] if more else None
                 caption = caption.replace("\v", "\n")
                 # The editor's Image Caption box shows captionRichText whenever it is an object (desc only when it is null), and on a
                 # caption edit it writes desc = the blocks' text joined by "\n"; so both carry the caption, one block per line
-                rich = [{"key": _key("cap%d" % n, i), "text": line, "type": "unstyled", "depth": 0, "inlineStyleRanges": [],
-                         "entityRanges": [], "data": {}} for i, line in enumerate(caption.split("\n"))] if caption else []
+                rich, cap_links = [], {}
+                for i, line in enumerate(caption.split("\n") if caption else []):
+                    ranges, hit = [], source_span(line) if link and not cap_links else None
+                    if hit:
+                        ranges = [{"key": 0, "offset": hit[0], "length": hit[1]}]
+                        cap_links["0"] = {"type": "LINK", "mutability": "MUTABLE", "data": {"url": link}}
+                    rich.append({"key": _key("cap%d" % n, i), "text": line, "type": "unstyled", "depth": 0, "inlineStyleRanges": [],
+                                 "entityRanges": ranges, "data": {}})
                 entity_map[str(ei)] = {
                     "type": "image",
                     "mutability": "IMMUTABLE",
@@ -201,7 +238,8 @@ def build_content(items, photos, spans=None, markers=True):
                              "resizedWebp": photo.get("resizedWebp") or {},
                              "imageFile": photo.get("imageFile") or {},
                              "__typename": "Photo",
-                             "captionRichText": {"blocks": rich, "entityMap": {}}},
+                             "captionRichText": {"blocks": rich, "entityMap": cap_links},
+                             **({"url": link} if link else {})},
                 }
                 blocks.append({"key": _key("img", n), "text": " ", "type": "atomic", "depth": 0,
                                "inlineStyleRanges": [],
@@ -248,6 +286,9 @@ CITE_HEAD = re.compile(r"^[＃#\s]*參考資料(?:\s*[:：]\s*|\s+)\S")     # co
 CITE_LINE = re.compile(r"^\s*[^\s（(][^（(]{0,80}[（(]\d{4}年[^）)]{0,10}[）)]\s*[，,]")
 # The working area editors keep after the article: spare titles and photos, cut paragraphs, keywords. A short line starting so is its heading
 WORKSPACE = re.compile(r"^(?:備用|刪掉|刪除|暫放|關鍵字)")
+# Spare pictures kept after the references (#122). Unlike the working area this section ends at the next known one, so notes and
+# references written after it stay. Its heading, text and pictures stay out of the draft and nothing under it is uploaded
+SPARE = re.compile(r"^圖片備選")
 
 
 def _bare(text):
@@ -283,6 +324,52 @@ def _cite_end(items, head):
     return j
 
 
+def _refs_head(kind, text):
+    return kind in ("p", "h2", "h3", "h4") and _bare(text) == "參考資料"
+
+
+def _spare(kind, text):
+    return kind in ("p", "h2", "h3", "h4") and len(_bare(text)) <= 12 and bool(SPARE.match(_bare(text)))
+
+
+def _spare_items(items):
+    """The indexes of every spare-pictures heading and what is under it: up to where a references range would end too (_cite_end), or a
+    "參考資料" heading."""
+    gone = set()
+    for i, (k, t) in enumerate(items):
+        if _spare(k, t):
+            j = _cite_end(items, i)
+            gone.update(range(i, next((x for x in range(i + 1, j) if _refs_head(*items[x])), j)))
+    return gone
+
+
+def _text_count(items, gone):
+    """How many paragraphs in `gone` are text the writer may miss: not blank, not an image-marker or caption line."""
+    return sum(1 for x in gone if items[x][1].strip() and not items[x][1].startswith(("【圖片】", "【圖說】")))
+
+
+def _drop(parsed, gone):
+    """(A copy of parsed without the items in `gone` and the pictures paired to them, those pictures' media ids)."""
+    media = {p["media"] for p in parsed.get("pairs", []) if p["idx"] in gone and p.get("media")}
+    out = _without(parsed, gone, parsed["items"], parsed.get("spans") or {})
+    out["body_media"] = [m for m in parsed.get("body_media", []) if m not in media]
+    if isinstance(parsed.get("images"), dict):          # a Google Doc's images before download: {object id: link}
+        out["images"] = {o: u for o, u in parsed["images"].items() if o not in media}
+    return out, media
+
+
+def cut_spare(parsed):
+    """`parsed` without its spare-pictures sections, with parsed["spare"] = (pictures left out, other paragraphs left out) for the report.
+    Without such a heading it is returned as given."""
+    items = parsed["items"]
+    gone = _spare_items(items)
+    if not gone:
+        return parsed
+    out, media = _drop(parsed, gone)
+    out["spare"] = (len(media), _text_count(items, {x for x in gone if not _spare(*items[x])}))
+    return out
+
+
 def _cite_run(items, lo, media):
     """The first run of reference lines from items[lo] on (two or more, or list items; blank items inside it are skipped), else []."""
     run = []
@@ -302,26 +389,23 @@ def _cite_run(items, lo, media):
 def cut_workspace(parsed):
     """Everything from the first working-area heading (備用標, 刪掉的段落, 備用照, 關鍵字 ...) to the end stays out of the draft, except a
     "參考資料" heading there and its range, or without the heading a run of reference lines: split_citations still moves them into the
-    field. Images there are neither downloaded nor uploaded. Returns (warnings, parsed); `parsed` itself is never changed, and nothing
-    found returns it as given."""
+    field. Images there are neither downloaded nor uploaded. Spare-pictures sections go first (cut_spare). Returns (warnings, parsed);
+    `parsed` itself is never changed, and nothing found returns it as given."""
+    parsed = cut_spare(parsed)
     items = parsed["items"]
     start = next((i for i, (k, t) in enumerate(items) if _workspace(k, t)), None)
     if start is None:
         return [], parsed
-    heads = [i for i, (k, t) in enumerate(items) if k in ("p", "h2", "h3", "h4") and _bare(t) == "參考資料"]
+    heads = [i for i, x in enumerate(items) if _refs_head(*x)]
     if heads and heads[-1] > start:
         keep = set(range(heads[-1], _cite_end(items, heads[-1])))
     else:       # reference lines there without the heading are kept too: at the end of the body split_citations takes them
         pairs = parsed.get("pairs", [])
         keep = set(_cite_run(items, start, {p["idx"] for p in pairs} | {p["idx"] + 1 for p in pairs if p["caption"]}))
     gone = set(range(start, len(items))) - keep
-    media = {p["media"] for p in parsed.get("pairs", []) if p["idx"] in gone and p.get("media")}
-    out = _without(parsed, gone, items, parsed.get("spans") or {})
-    out["body_media"] = [m for m in parsed.get("body_media", []) if m not in media]
-    if isinstance(parsed.get("images"), dict):          # a Google Doc's images before download: {object id: link}
-        out["images"] = {o: u for o, u in parsed["images"].items() if o not in media}
-    n = sum(1 for x in gone if items[x][1].strip() and not items[x][1].startswith(("【圖片】", "【圖說】")))
-    return ["「%s」以下是寫稿的工作區（%d 段、%d 張圖），沒放進草稿，要用請自己貼進後台" % (_bare(items[start][1]), n, len(media))], out
+    out, media = _drop(parsed, gone)
+    return ["「%s」以下是寫稿的工作區（%d 段、%d 張圖），沒放進草稿，要用請自己貼進後台"
+            % (_bare(items[start][1]), _text_count(items, gone), len(media))], out
 
 
 # spec 025: a watermark goes on only what the editor marks. The marker is part of the manuscript, so it is taken out before anything
@@ -470,15 +554,41 @@ def _watermark_left(items):
     return out + (["另有 %d 段提到「%s」，同上，請核對" % (len(hits) - 3, WM_WORD)] if len(hits) > 3 else [])
 
 
+URL_LINE = re.compile(r"^https?://\S+$")
+
+
+def _cite_entries(text, spans):
+    """One references paragraph -> [(entry text, link spans)]. Editors list several sources in one paragraph with soft line breaks
+    (U+000B), so each line is an entry; a line that is only a web address belongs to the line before it (title, then its address),
+    and the two are joined with a space. Blank lines go. Spans are cut to their line and moved to the entry's own offsets.
+    shortcut: one source wrapped over two lines with no address on the second becomes two entries, the report says when a
+    paragraph was split so the editor can check; upgrade if that wrapping turns out to be common."""
+    lines, pos = [], 0
+    for raw in text.split("\v"):
+        a = pos + len(raw) - len(raw.lstrip())
+        b = pos + len(raw.rstrip())
+        pos += len(raw) + 1
+        if b > a:
+            lines.append([a, b])
+    groups = []
+    for a, b in lines:
+        if groups and URL_LINE.match(text[a:b]):
+            groups[-1][1] = b
+        else:
+            groups.append([a, b])
+    return [(text[a:b].replace("\v", " "),
+             [(max(s, a) - a, min(e, b) - a, k, v) for s, e, k, v in spans if max(s, a) < min(e, b)]) for a, b in groups]
+
+
 def split_citations(parsed):
     """Move the paragraphs under the last top-level "參考資料" heading into a citations Draft.js state.
     Returns (citations content or None, warnings, parsed). `parsed` itself is never changed: on a hit the third value is a copy whose items, spans and
     image pairs' "idx" are shifted to the shorter body, and without a hit it is `parsed` as given.
 
     Range: the item after the heading up to the next subheading, the end, a lookalike heading (參考文獻 ...) or a paragraph that starts with a
-    dropdown marker (that paragraph and what follows stay in the body). Every non-empty paragraph or list item becomes one list item; empty
-    paragraphs in the range go with them. Only links are carried (the field has no italic button), and a soft line break (U+000B) becomes a space
-    (same length, so spans stay in place). Tables and images (found through the image pairs, not through text) stay in the body. Nothing found: nothing changes."""
+    dropdown marker (that paragraph and what follows stay in the body). Every non-empty paragraph or list item becomes list items, one per
+    line (`_cite_entries`: a soft line break starts a new entry, except before a line that is only a web address); empty
+    paragraphs in the range go with them. Only links are carried (the field has no italic button). Tables and images (found through the image pairs, not through text) stay in the body. Nothing found: nothing changes."""
     items, spans, pairs = parsed["items"], parsed.get("spans") or {}, parsed.get("pairs", [])
     plain = ("p", "h2", "h3", "h4")
     hits = [i for i, (k, t) in enumerate(items) if k in plain and _bare(t) == "參考資料"]
@@ -517,11 +627,18 @@ def split_citations(parsed):
             warns.append("「%s」同一段就有內容，工具只認單獨成段的「參考資料」小標，這一段留在正文" % t[:20].replace("\v", " "))
     if not cites:
         return None, warns, parsed
-    texts = [items[x][1].replace("\v", " ") for x in cites]
-    cspans = {n: [sp for sp in spans.get(x, []) if sp[2] == "link"] for n, x in enumerate(cites)}
+    texts, cspans, split = [], {}, 0
+    for x in cites:
+        entries = _cite_entries(items[x][1], [sp for sp in spans.get(x, []) if sp[2] == "link"])
+        split += len(entries) > 1
+        for t, sp in entries:
+            cspans[len(texts)] = sp
+            texts.append(t)
     content = build_content([("list", t) for t in texts], {}, cspans, markers=False)
     rest = _without(parsed, gone, items, spans)
     note = "參考資料 %d 筆放進「參考資料」欄位（%d 個連結）" % (len(texts), len(content["entityMap"]))
+    if split:
+        note += "；%d 段裡有換行，一行當一筆（只有網址的那一行接在上一行後面），請核對筆數" % split
     if any(items[x][0] == "list" for x in cites):
         note += "；原本若是編號清單，編號不會保留"
     return content, warns + [note], rest
@@ -1295,7 +1412,7 @@ def resolve_photos(parsed, gql, headers=None):
                                                             pair["name"]))
         if action in ("新上傳", "既有（站上同一張）") and not any(c in pair["caption"] for c in CREDIT):   # only a reminder; the caption is this document's
             warnings.append("圖說沒寫出處，%s記得到後台補：%s" % ("已照傳，" if action == "新上傳" else "", pair["name"]))
-        photos[pair["idx"]] = (photo, pair["caption"])
+        photos[pair["idx"]] = (photo, pair["caption"], pair["link"]) if pair.get("link") else (photo, pair["caption"])
         actions.append({"name": pair["name"], "photo_id": photo["id"], "action": action,
                         **({"shrunk": note} if note else {}), **({"same": same} if same else {}),
                         **({"watermark": True} if pair.get("watermark") and wm is True else {}),
@@ -1362,17 +1479,46 @@ def resolve_hero(parsed, photos):
     """Hero image: the first image in the leading block. If it is the same file as one in the body, reuse the Photo
     resolve_photos used for it (`photos`, by item index: an upload may have been renamed, #92); otherwise do not guess and
     list it as to-do."""
-    if not parsed["pre_media"]:
-        return None, []
+    hero, todo, _ = hero_choice(parsed, photos)
+    return hero, todo
+
+
+def _same_media(parsed, a, b):
+    """The same file: the same media key, or for a Google Doc (`hero_gdoc`) the same downloaded bytes, because pasting one picture
+    twice gives two inline objects; failing that, the same picture recompressed or resized (spec 032's comparison). A picture
+    that was not downloaded (None) matches nothing."""
+    if a is not None and a == b:
+        return True
+    if not parsed.get("hero_gdoc") or a is None or b is None:
+        return False
+    try:
+        da, db = parsed["zip"].read(a), parsed["zip"].read(b)
+        return da == db or _same_picture(da, db)
+    except Exception:       # a file Pillow cannot read is not the same picture; nothing is guessed
+        return False
+
+
+def hero_choice(parsed, photos):
+    """`resolve_hero` plus the rule that picked the image (spec 033): (hero, todo, rule). A Google Doc (`hero_gdoc`) whose leading
+    table has no picture uses the first picture in the body; the rule is None when no image was chosen."""
     todo = []
-    first = parsed["pre_media"][0]
-    same = [p["idx"] for p in parsed["pairs"] if p["media"] == first and p["idx"] in photos]
+    pre = parsed["pre_media"]
+    if not pre:
+        if not parsed.get("hero_gdoc"):
+            return None, [], None
+        if parsed.get("pre_objs"):         # the table has a picture that was not downloaded: do not replace the editor's choice with another picture
+            return None, ["%s裡的圖沒有下載成功，請編輯自行設定 heroImage 與 og image" % parsed.get("hero_from", "代表圖表格")], None
+        first = next((p["idx"] for p in parsed["pairs"] if p["idx"] in photos), None)
+        if first is None:
+            return None, [], None
+        return photos[first][0], [], "內文第一張圖（沒有代表圖表格或表格沒有圖）"
+    same = [p["idx"] for p in parsed["pairs"] if _same_media(parsed, p["media"], pre[0]) and p["idx"] in photos]
     hero = photos[same[0]][0] if same else None
     if hero is None:
-        todo.append("代表圖（%s）在正文找不到對應的【圖片】→ 缺檔名與圖說，請編輯自行設定 heroImage 與 og image" % first)
-    if len(parsed["pre_media"]) > 1:
-        todo.append("前置區塊還有 %d 張圖未處理（只取第一張當代表圖）" % (len(parsed["pre_media"]) - 1))
-    return hero, todo
+        todo.append("代表圖（%s）在正文找不到對應的【圖片】→ 缺檔名與圖說，請編輯自行設定 heroImage 與 og image" % pre[0])
+    if len(pre) > 1:
+        todo.append("前置區塊還有 %d 張圖未處理（只取第一張當代表圖）" % (len(pre) - 1))
+    return hero, todo, (parsed.get("hero_from", "代表圖表格") if hero else None)
 
 
 def hero_fields(hero):
@@ -1718,11 +1864,17 @@ def submit_parsed(parsed, report, dry_run=False):
     if citations:
         report["citations"] = len(citations["blocks"])
     cite_warn = cut_warn + ann_warn + cite_warn + _watermark_left(parsed["items"])      # spec 025: a marker that was mistyped is still text
+    pictures, paragraphs = parsed.get("spare", (0, 0))       # #122
+    spare_todo = ["有 %d 張備選圖沒有上傳" % pictures] if pictures else []
+    if paragraphs:
+        cite_warn.append("「圖片備選」底下的 %d 段文字沒放進草稿，要用請自己貼進後台" % paragraphs)
     # spec 015: reminders only, the draft is not changed
     report["style"] = style_check.check(parsed.get("title") or report.get("title"), parsed["items"])
     if dry_run:
         content = build_content(parsed["items"], {}, parsed.get("spans"))
         report["warnings"] += cite_warn + _orphan_captions(content)
+        if spare_todo:
+            report.setdefault("todo", []).extend(spare_todo)
         report["blocks"] = dict(Counter(b["type"] for b in content["blocks"]))
         report["images"] = [{"name": p["name"], "media": p["media"],
                              "credit": any(c in p["caption"] for c in CREDIT),
@@ -1767,9 +1919,9 @@ def submit_parsed(parsed, report, dry_run=False):
             parsed = _without(parsed, {top}, parsed["items"], parsed.get("spans") or {})
     with timed(timings, "上傳圖片"):
         photos, actions, warnings = resolve_photos(parsed, cms.gql_with(headers), headers)
-    hero, hero_todo = resolve_hero(parsed, photos)
-    if not hero and not hero_todo:     # a Google Doc has no leading block, so the hero image always has to be set by a person
-        hero_todo = ["代表圖與 og image 請在後台設定（工具沒有設 heroImage，og image 也沒有接）"]
+    hero, hero_todo, hero_rule = hero_choice(parsed, photos)
+    if not hero and not hero_todo:     # no picture in the leading table and none in the body: a person sets both
+        hero_todo = ["代表圖與 og image 請在後台設定（代表圖表格沒有圖，內文也沒有圖）"]
     content = build_content(parsed["items"], photos, parsed.get("spans"))
 
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -1802,6 +1954,7 @@ def submit_parsed(parsed, report, dry_run=False):
         report["similar"] = check_duplicates(
             gql, [a["photo_id"] for a in actions if a.get("action") == "新上傳"])
     report["hero_photo_id"] = hero["id"] if hero else None
+    report["hero_rule"] = hero_rule
     with timed(timings, "標籤"):
         report["tags"] = attach_tags(gql, created["id"], title + "\n" + "\n".join(b.get("text", "") for b in content["blocks"]), cms)
     # Related posts before the byline: they have a time budget and the byline has none, so they get the earlier clock
@@ -1816,7 +1969,7 @@ def submit_parsed(parsed, report, dry_run=False):
                 report["byline"].setdefault("todo", []).append("作者沒掛上，內文拿掉的署名請貼回或到後台補作者：" + removed)
     report["warnings"] = warnings + cite_warn + _orphan_captions(content)
     done = _attached_fields(report)        # an empty field the tool filled is not left for the editor; a filled one stays, it may say more
-    report["todo"] = hero_todo + [
+    report["todo"] = hero_todo + spare_todo + [
         "%s：%s" % (k, v) if v else "%s（未填）" % k
         for k, v in ([(f.strip("【】"), parsed["meta"].get(f.strip("【】"), "")) for f in FIELDS]) if v or k not in done
     ] + (report.get("byline") or {}).pop("todo", []) + (
@@ -1872,7 +2025,8 @@ def _print_report(report):
         for x in _dupe_lines(report["similar"]):
             print("  - " + x)
     if report.get("hero_photo_id"):
-        print("代表圖：Photo " + str(report["hero_photo_id"]) + "（og image 也設成同一張）")
+        print("代表圖：Photo " + str(report["hero_photo_id"]) + "（og image 也設成同一張）"
+              + ("，依據：" + report["hero_rule"] if report.get("hero_rule") else ""))
     if _part_lines(report):
         print("標籤、分類作者與相關文章：")
         for x in _part_lines(report):
@@ -1919,9 +2073,14 @@ def main():
     elif "--list-tools" in args:                   # for the shell: changing tools or descriptions only needs a new binary, with no shell reinstall
         import cms
         _emit_json(lambda: {"version": VERSION, "tools": cms.tool_list()})
+    elif "--watch-login" in args:                  # started detached by browser_session.open_login_window on Windows (#113): closes the login window once the sign-in is done
+        import browser_session
+        i = args.index("--watch-login")
+        if len(args) >= i + 4:
+            browser_session.watch_main(*args[i + 1:i + 4])
     elif "--selfcheck" in args:
         _selfcheck()
-        import submit_gdoc                         # the same binary's second input: check it together, which also verifies it was bundled into the binary
+        import submit_gdoc                       # the same binary's second input: check it together, which also verifies it was bundled into the binary
         submit_gdoc._selfcheck()
         import ga_report                           # spec 013's weekly GA4 numbers ship in this binary too
         ga_report._selfcheck()

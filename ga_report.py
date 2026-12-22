@@ -27,6 +27,9 @@ BOT_RULE_VERSION = "2026-12-11b"
 HOSTS = {"andGroup": {"expressions": [
     {"filter": {"fieldName": "hostName", "stringFilter": {"matchType": "FULL_REGEXP", "value": r"(.+\.)?e-info\.org\.tw"}}},
     {"notExpression": {"filter": {"fieldName": "hostName", "inListFilter": {"values": ["cms.e-info.org.tw"]}}}}]}}
+# Pages titled 找不到頁面 are the site's 404s (mostly /search/google/<word>); no figure of the report counts them
+NOT_FOUND = {"notExpression": {"filter": {"fieldName": "pageTitle", "stringFilter": {"matchType": "BEGINS_WITH", "value": "找不到頁面"}}}}
+BASE = {"andGroup": {"expressions": [HOSTS, NOT_FOUND]}}
 BOT_RES = {"1280x1200", "1366x1366", "1600x1600", "1280x1600", "800x600"}
 MIN_VIEWS, MAX_ENG = 30, 1.0                  # a segment with 30+ views and under 1 s of engagement per view is a bot
 SEG = ["country", "screenResolution", "deviceCategory"]
@@ -52,10 +55,10 @@ def last_week(today):
 
 def body(start, end, dims, flt=None, order=False, limit=100000):
     """Every query counts only HOSTS: the property also records the CMS preview, the site's cloud host, Google Translate
-    proxies and IP addresses, none of them readers."""
+    proxies and IP addresses, none of them readers. It also leaves out NOT_FOUND pages, which no reader looked for."""
     b = {"dateRanges": [{"startDate": str(start), "endDate": str(end)}], "dimensions": [{"name": d} for d in dims],
          "metrics": [{"name": m} for m in MET], "limit": limit,
-         "dimensionFilter": {"andGroup": {"expressions": [HOSTS, flt]}} if flt else HOSTS}
+         "dimensionFilter": {"andGroup": {"expressions": [BASE, flt]}} if flt else BASE}
     if order:
         b["orderBys"] = [{"metric": {"metricName": "screenPageViews"}, "desc": True}]
     return b
@@ -103,13 +106,16 @@ def split(rs, key_len):
 
 
 def total(post, start, end, flt=None):
-    """(exact raw metrics, human estimate, share of sessions excluded) for the whole site or one filter.
+    """(raw metrics, human estimate, share of sessions excluded) for the whole site or one filter.
+
+    Raw and estimate both come from the one segment query, so the estimate can never exceed the raw numbers. An ungrouped
+    query is not used: GA4 files part of the views under "(other)" there and leaves them out (2025: 9.44 M views against 10.94 M
+    grouped). Users summed over segments slightly overcount people, in the raw numbers as in the estimate.
 
     For the whole site a view also counts as a bot when its page's own segment is one (the rule the top ten pages use), so
     a bot hidden in a big human segment on one page comes off the site estimate too (11/23-29: 39,233 views on one page).
     Views and engagement come from the page rows; users and sessions of those page-level bots are taken off the
     site-level ones, which counts a bot that opened several such pages more than once."""
-    got = rows(post, body(start, end, [], flt), all_pages=False)
     site = rows(post, body(start, end, SEG, flt))
     raw, hum = split(site, 0).get((), (ZERO, ZERO))
     if flt is None:
@@ -123,7 +129,7 @@ def total(post, start, end, flt=None):
                 hum[U], hum[S] = max(hum[U] - m[U], 0.0), max(hum[S] - m[S], 0.0)
             else:
                 hum[V], hum[E] = hum[V] + m[V], hum[E] + m[E]
-    return (got[0][1] if got else ZERO), hum, (1 - hum[S] / raw[S] if raw[S] else 0.0)
+    return raw, hum, (1 - hum[S] / raw[S] if raw[S] else 0.0)
 
 
 def bare(title):
@@ -147,7 +153,8 @@ def plain_run(value):
 
 
 def top(post, start, end, dim, n=10, flt=None):
-    """[(value, exact raw metrics, human estimate)] for the n values of dim with the most raw views (within flt if given)."""
+    """[(value, raw metrics, human estimate)] for the n values of dim with the most raw views (within flt if given). The
+    ungrouped query only picks and orders the values; the numbers shown are the segment sums, as in total()."""
     raw = rows(post, body(start, end, [dim], flt, order=True, limit=n), all_pages=False)
     keys = {d[0] for d, _ in raw}
     pats = sorted({plain_run(k) for k in keys} - {""})
@@ -155,7 +162,7 @@ def top(post, start, end, dim, n=10, flt=None):
                                         for p in pats]}}
     near = {"andGroup": {"expressions": [flt, near]}} if flt else near
     est = split([(d, m) for d, m in rows(post, body(start, end, [dim] + SEG, near)) if d[0] in keys], 1) if pats else {}
-    return [(d[0], m, est.get((d[0],), (ZERO, ZERO))[1]) for d, m in raw]
+    return [(d[0], *est.get((d[0],), (m, ZERO))) for d, m in raw]
 
 
 def num(v):
@@ -173,7 +180,7 @@ def site_block(post, start, end):
     home, home_h, _ = total(post, start, end, exact("pageTitle", HOME_TITLE))
     out = ["%d/%d-%d/%d" % (start.month, start.day, end.month, end.day),
            "（括號裡是排除機器人後的估計，暫定規則 %s 版，本週排除 %.0f%% 的工作階段；混在真人流量裡的機器人分不出來，"
-           "估計仍可能偏高）" % (BOT_RULE_VERSION, share * 100),
+           "估計仍可能偏高；已排除找不到頁面）" % (BOT_RULE_VERSION, share * 100),
            "首頁：%s（%s）；總瀏覽：%s（%s）；平均參與時間：%s（%s）" % (
                num(home[V]), num(home_h[V]), num(site[V]), num(site_h[V]), secs(site[E], site[U]), secs(site_h[E], site_h[U])),
            ""]
@@ -228,17 +235,14 @@ CHUNK = 50                                              # ids per regular expres
 
 
 def page_stats(post, ids, first, last):
-    """{post id: (raw metrics, human estimate, [organic, direct, newsletter] views)} over first..last. A path /node/<id>
-    followed by anything but a digit (a link that carried text after the id) counts for that post; the editors'
+    """{post id: (raw metrics, human estimate, [organic, direct, newsletter] views)} over first..last, raw and estimate
+    from the same segment rows (users summed over a post's paths slightly overcount people). A path /node/<id> followed by
+    anything but a digit (a link that carried text after the id) counts for that post; the editors'
     /preview-server/node/<id> does not."""
-    raw, seg, ch = {}, [], {}
+    seg, ch = [], {}
     for i in range(0, len(ids), CHUNK):
         flt = {"filter": {"fieldName": "pagePath", "stringFilter": {
             "matchType": "FULL_REGEXP", "value": "/node/(%s)([^0-9].*)?" % "|".join(ids[i:i + CHUNK])}}}
-        for d, m in rows(post, body(first, last, ["pagePath"], flt)):
-            r = raw.setdefault(NODE.match(d[0]).group(1), [0.0] * len(MET))
-            for k, v in enumerate(m):
-                r[k] += v                                # users summed over a post's paths slightly overcount people
         seg += [([NODE.match(d[0]).group(1)] + d[1:], m) for d, m in rows(post, body(first, last, ["pagePath"] + SEG, flt))]
         for d, m in rows(post, body(first, last, ["pagePath", "sessionDefaultChannelGroup", "sessionSource"], flt)):
             c = ch.setdefault(NODE.match(d[0]).group(1), [0.0, 0.0, 0.0])
@@ -246,7 +250,7 @@ def page_stats(post, ids, first, last):
             c[1] += m[V] if d[1] == "Direct" else 0
             c[2] += m[V] if "電子報" in d[2] else 0
     est = split(seg, 1)
-    return {i: (raw.get(i, ZERO), est.get((i,), (ZERO, ZERO))[1], ch.get(i, [0.0, 0.0, 0.0])) for i in ids}
+    return {i: (*est.get((i,), (ZERO, ZERO)), ch.get(i, [0.0, 0.0, 0.0])) for i in ids}
 
 
 def queries(sc_post, first, last, aid=None, n=10):
